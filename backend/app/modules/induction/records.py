@@ -204,6 +204,11 @@ def _answers(fb: InductionFeedback) -> list[dict]:
     ]
 
 
+def _signature(fb: InductionFeedback) -> dict:
+    """The User Acknowledgement and typed-name e-signature; null on submissions made before they existed."""
+    return {"acknowledged_at": iso(fb.acknowledged_at), "signature_name": fb.signature_name, "signed_at": iso(fb.signed_at)}
+
+
 def _feedback_row(fb, e, b, d) -> dict:
     values = [v for v in fb.ratings.values() if isinstance(v, int)]
     return {
@@ -220,6 +225,7 @@ def _feedback_row(fb, e, b, d) -> dict:
         "answers": _answers(fb),
         "comment": fb.comment_text,
         "comment_label": fb.form_snapshot.get("comment_label"),
+        **_signature(fb),
     }
 
 
@@ -250,7 +256,7 @@ def record_detail(db: Session, induction: InductionProgramme, assignment: Induct
         "completed_at": iso(assignment.completed_at),
         # Answer review is not enabled for induction, so the detail shows the outcome, not the answers.
         "assessment": result_facts(db, attempt) if attempt and attempt.submitted_at else ({"attempt_status": attempt.status, "started_at": iso(attempt.started_at), "expires_at": iso(attempt.expires_at)} if attempt else None),
-        "feedback": {"submitted_at": iso(fb.submitted_at), "form_version": fb.form_version, "answers": _answers(fb), "comment": fb.comment_text, "comment_label": fb.form_snapshot.get("comment_label")} if fb else None,
+        "feedback": {"submitted_at": iso(fb.submitted_at), "form_version": fb.form_version, "answers": _answers(fb), "comment": fb.comment_text, "comment_label": fb.form_snapshot.get("comment_label"), **_signature(fb)} if fb else None,
     }
 
 
@@ -328,13 +334,16 @@ def feedback_report(db: Session, induction: InductionProgramme, f: RecordFilters
         code="INDUCTION_FEEDBACK",
         title=f"{induction.name} · Induction Feedback Form Records",
         description="Every submitted induction feedback form with its full answers.",
-        columns=["Employee ID", "Employee", "Department", "Batch", "Submitted on", "Form version"] + [f"v{v}: {text}" for v, _, text in columns] + ["Comment"],
+        columns=["Employee ID", "Employee", "Department", "Batch", "Submitted on", "Form version"] + [f"v{v}: {text}" for v, _, text in columns] + ["Comment", "Acknowledged", "E-signature", "Signed on"],
     )
     for fb, e, b, d in rows:
         by_key = {q["key"]: q for q in fb.form_snapshot.get("questions", [])}
         answers = [configuration.answer_label(by_key[key], fb.ratings.get(key)) if v == fb.form_version and key in by_key else "" for v, key, _ in columns]
-        report.rows.append([e.employee_code, e.full_name, d.name if d else "", batch_label(b), _when(fb.submitted_at), f"v{fb.form_version}", *answers, fb.comment_text or ""])
-    report.definitions = ["Ratings run from 1 (lowest) to 5 (highest). Answers keep the wording of the form version they were given on."]
+        report.rows.append([e.employee_code, e.full_name, d.name if d else "", batch_label(b), _when(fb.submitted_at), f"v{fb.form_version}", *answers, fb.comment_text or "", "Yes" if fb.acknowledged_at else "", fb.signature_name or "", _when(fb.signed_at)])
+    report.definitions = [
+        "Ratings run from 1 (lowest) to 5 (highest). Answers keep the wording of the form version they were given on.",
+        "E-signature is the full name the employee typed when signing; Signed on is when the signed form was received. Both are blank for forms submitted before e-signing was introduced.",
+    ]
     return report
 
 

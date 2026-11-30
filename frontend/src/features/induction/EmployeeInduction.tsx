@@ -1,8 +1,9 @@
 "use client";
 
-/* The employee's induction (owner decision of 27 Nov 2026): required straight after sign-in, then the common induction
-   feedback form, then the workspace. Reuses the secure start, the exam screen, the result styling and the feedback
-   dialog; the attempt lives in the induction module's own tables (/me/induction). */
+/* The employee's induction (owner decision of 27 Nov 2026): required straight after sign-in, then the Induction
+   Feedback Form (with acknowledgement and e-signature), then the workspace. The assessment and form are the assigned
+   induction's own. Reuses the secure start, the exam screen and the result styling; the feedback form is the
+   induction-only InductionFeedbackForm (Training keeps its FeedbackDialog). */
 
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
@@ -10,7 +11,6 @@ import { Icon } from "@/components/icons";
 import { FocusShell } from "@/components/shell/AppShell";
 import { HOME, landingPath } from "@/components/shell/nav";
 import { Badge, Btn, BtnLink, ErrorPanel, Loaded, Loading, Metrics, PageTitle, useToast } from "@/components/ui";
-import { FeedbackDialog } from "@/features/exam/FeedbackForm";
 import { SecureStart } from "@/features/exam/GateFlow";
 import { VIOLATION_LABELS } from "@/features/exam/monitor";
 import { ApiError, api } from "@/lib/api";
@@ -18,6 +18,7 @@ import { useApi, useSession } from "@/lib/hooks";
 import { browserStorage, clearPendingAnswers, countUnconfirmedAnswers } from "@/lib/pendingAnswers";
 import type { AttemptView, InductionFeedbackView, InductionResult, MyInduction } from "@/lib/types";
 import { dateTime, duration, firstName, greeting } from "@/lib/utils";
+import { InductionFeedbackForm } from "./InductionFeedbackForm";
 import { minutes, STATUS_LABEL } from "./inductionView";
 
 const EXAM_PATHS = { api: "/me/induction/attempts", result: "/induction/result" };
@@ -82,7 +83,7 @@ export function InductionGate() {
         rules={{ require_fullscreen: facts.require_fullscreen, violation_limit: facts.violation_limit }}
         running={running}
         facts={[
-          ["clipboard", "Assessment", "Common Induction Assessment"],
+          ["clipboard", "Assessment", mine.assessment_title ?? `${mine.induction.name} Assessment`],
           ["file", "Questions", facts.question_count],
           ["clock", "Duration", minutes(facts.duration_seconds)],
           ["target", "Pass mark", `${facts.pass_mark_percent}% or higher`],
@@ -115,7 +116,7 @@ export function InductionGate() {
         <div className="gate-training">
           <span className="eyebrow">{mine.batch_label?.toUpperCase()}</span>
           <h2>{mine.induction.name}</h2>
-          <p>{mine.induction.description ?? "Common Induction Assessment"}</p>
+          <p>{mine.induction.description ?? mine.assessment_title ?? `${mine.induction.name} Assessment`}</p>
           {facts ? (
             <Metrics
               items={[
@@ -305,12 +306,7 @@ export function InductionResultPage() {
         </Btn>
       </div>
       {open && required && feedback ? (
-        <FeedbackDialog<InductionFeedbackView>
-          attemptId={attemptId ?? ""}
-          submitPath="/me/induction/feedback"
-          title="Induction Feedback Form"
-          intro="Tell us about your induction experience. Your answers help L&D improve the induction."
-          comment={{ enabled: feedback.comment_enabled, label: feedback.comment_label }}
+        <InductionFeedbackForm<InductionFeedbackView>
           view={feedback}
           onClose={() => setOpen(false)}
           onSubmitted={(view) => {
@@ -346,7 +342,7 @@ export function MyInductionPage() {
                 items={[
                   ["Induction status", m.status ? STATUS_LABEL[m.status] : "—", m.completed_at ? `Completed ${dateTime(m.completed_at)}` : "Assessment, then feedback"],
                   ["Assessment", m.attempt ? (m.attempt.result_status === "PASSED" ? "Passed" : m.attempt.result_status === "NOT_PASSED" ? "Not passed" : "In progress") : "Not started", m.attempt?.submitted_at ? `Submitted ${dateTime(m.attempt.submitted_at)}` : "Taken once"],
-                  ["Feedback", m.status === "COMPLETED" ? "Submitted" : "Pending", "Common induction form"],
+                  ["Feedback", m.status === "COMPLETED" ? "Submitted" : "Pending", "Induction feedback form"],
                 ]}
               />
               {!m.ready && !m.attempt ? <div className="notice left">Your induction assessment is not ready yet. L&amp;D has been notified; you will be asked to take it when it is.</div> : null}

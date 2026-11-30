@@ -766,7 +766,7 @@ APPROVED_FEEDBACK_ROUTES = {
     "/api/v1/attempts/{attempt_id}/feedback",
     "/api/v1/admin/feedback",
     "/api/v1/me/induction/feedback",
-    "/api/v1/admin/induction/feedback-form",
+    "/api/v1/admin/inductions/{induction_id}/feedback-form",
     "/api/v1/admin/inductions/{induction_id}/records/feedback",
 }
 

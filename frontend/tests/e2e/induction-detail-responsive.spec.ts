@@ -110,11 +110,15 @@ test.describe("Induction detail page (mocked API)", () => {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       expect(overflow).toBeLessThanOrEqual(0);
 
-      // Tabs stay on one line; filters: three columns on desktop, stacked on phones.
-      // Rows are counted with a few pixels' tolerance for sub-pixel layout.
+      // The five tabs stay on one line above phone width and wrap into an even grid on phones, never clipped.
+      // Filters: three columns on desktop, stacked on phones. Rows are counted with a few pixels' tolerance.
       const lines = (tops: number[]) => tops.sort((a, b) => a - b).filter((t, i, all) => i === 0 || t - all[i - 1] > 4).length;
-      const tabs = await page.locator(".induction-tabs:not(.induction-subtabs) > .btn").evaluateAll((t) => t.map((b) => b.getBoundingClientRect().top));
-      expect(lines(tabs)).toBe(1);
+      const tabBoxes = await page.locator(".induction-tabs:not(.induction-subtabs) > .btn").evaluateAll((t) => t.map((b) => ({ top: b.getBoundingClientRect().top, clipped: b.scrollWidth > b.clientWidth + 1 })));
+      expect(tabBoxes).toHaveLength(5);
+      expect(tabBoxes.filter((t) => t.clipped)).toEqual([]);
+      const tabLines = lines(tabBoxes.map((t) => t.top));
+      if (width > 640) expect(tabLines).toBe(1);
+      else expect(tabLines).toBeLessThanOrEqual(width >= 360 ? 2 : 3);
       const filters = await page.locator(".induction-member-filters > .field").evaluateAll((f) => f.map((e) => e.getBoundingClientRect().top));
       expect(lines(filters)).toBe(width > 1000 ? 1 : width > 640 ? 2 : 3);
 

@@ -1,12 +1,15 @@
-"""The common induction configuration, shared by every induction card and batch.
+"""Each induction's own configuration (30 Nov 2026; it was one common configuration before). Every batch of an
+induction uses it, and nothing here is shared between inductions: two inductions of one department can differ.
 
-- Assessment rules: numbered versions; one is current. An attempt copies the version it starts with.
-- The question paper: one ordered list of induction questions (separate from the Training question bank). Every
+- Assessment rules: numbered versions per induction; one is current. An attempt copies the version it starts with.
+- The question paper: the induction's ordered list of questions (separate from the Training question bank). Every
   employee gets every active question, in this order. Attempts snapshot each question, so later edits never change
   a started or finished attempt.
-- The feedback form: numbered versions; one is current. Assignments freeze the version when the assessment starts.
+- The feedback form: numbered versions per induction; one is current. Assignments freeze the version when the
+  assessment starts.
 
-Nothing here has a default: until L&D saves the official content, the module reports itself not ready.
+Nothing here has a default: until L&D saves an induction's content, that induction reports itself not ready.
+Writers hold the induction's row lock (get_induction(lock=True)), so its versions are numbered one at a time.
 """
 import re
 import secrets
@@ -26,12 +29,13 @@ from app.core.responses import num
 from app.models import (
     InductionAssessmentSettings,
     InductionFeedbackForm,
+    InductionProgramme,
     InductionQuestion,
     InductionQuestionOption,
 )
-from app.modules.feedback.questionnaire import STANDARD_OPTIONS, question as feedback_question
+from app.modules.feedback.questionnaire import STANDARD_OPTIONS
+from app.modules.feedback.questionnaire import question as feedback_question
 from app.modules.imports import question_format as qf
-from app.modules.induction.common import FORM_LOCK, QUESTIONS_LOCK, SETTINGS_LOCK, advisory_lock
 from app.modules.question_bank.router import MAX_OPTIONS, question_problem
 
 MAX_FEEDBACK_QUESTIONS = 30
@@ -49,8 +53,9 @@ class SettingsIn(BaseModel):
     require_fullscreen: bool = True
 
 
-def current_settings(db: Session) -> InductionAssessmentSettings | None:
-    return db.scalar(select(InductionAssessmentSettings).where(InductionAssessmentSettings.is_current.is_(True)))
+def current_settings(db: Session, induction_id: uuid.UUID) -> InductionAssessmentSettings | None:
+    S = InductionAssessmentSettings
+    return db.scalar(select(S).where(S.induction_id == induction_id, S.is_current.is_(True)))
 
 
 def settings_view(settings: InductionAssessmentSettings | None) -> dict | None:
@@ -68,12 +73,14 @@ def settings_view(settings: InductionAssessmentSettings | None) -> dict | None:
     }
 
 
-def save_settings(db: Session, body: SettingsIn, actor_id: uuid.UUID) -> InductionAssessmentSettings:
-    advisory_lock(db, SETTINGS_LOCK)
-    before = current_settings(db)
-    version = (db.scalar(select(func.max(InductionAssessmentSettings.version))) or 0) + 1
-    db.execute(update(InductionAssessmentSettings).where(InductionAssessmentSettings.is_current.is_(True)).values(is_current=False))
+def save_settings(db: Session, induction: InductionProgramme, body: SettingsIn, actor_id: uuid.UUID) -> InductionAssessmentSettings:
+    """A new version for this induction only. The caller holds the induction's row lock."""
+    S = InductionAssessmentSettings
+    before = current_settings(db, induction.id)
+    version = (db.scalar(select(func.max(S.version)).where(S.induction_id == induction.id)) or 0) + 1
+    db.execute(update(S).where(S.induction_id == induction.id, S.is_current.is_(True)).values(is_current=False))
     settings = InductionAssessmentSettings(
+        induction_id=induction.id,
         version=version,
         duration_seconds=body.duration_minutes * 60,
         pass_mark_percent=body.pass_mark_percent,
@@ -84,7 +91,7 @@ def save_settings(db: Session, body: SettingsIn, actor_id: uuid.UUID) -> Inducti
     )
     db.add(settings)
     db.flush()
-    record_audit(db, actor_id, "INDUCTION_SETTINGS_SAVED", "induction_assessment_settings", settings.id, before=settings_view(before), after=settings_view(settings))
+    record_audit(db, actor_id, "INDUCTION_SETTINGS_SAVED", "induction_assessment_settings", settings.id, before=settings_view(before), after={**settings_view(settings), "induction_id": str(induction.id)})
     return settings
 
 
@@ -130,20 +137,26 @@ def question_view(q: InductionQuestion) -> dict:
     }
 
 
-def all_questions(db: Session) -> list[InductionQuestion]:
-    return list(db.scalars(select(InductionQuestion).options(selectinload(InductionQuestion.options)).order_by(InductionQuestion.display_order, InductionQuestion.id)))
+def all_questions(db: Session, induction_id: uuid.UUID) -> list[InductionQuestion]:
+    Q = InductionQuestion
+    return list(db.scalars(select(Q).options(selectinload(Q.options)).where(Q.induction_id == induction_id).order_by(Q.display_order, Q.id)))
 
 
-def active_questions(db: Session) -> list[InductionQuestion]:
-    """The paper every employee gets, in its fixed order."""
-    return list(
-        db.scalars(
-            select(InductionQuestion)
-            .options(selectinload(InductionQuestion.options))
-            .where(InductionQuestion.status == QuestionStatus.ACTIVE)
-            .order_by(InductionQuestion.display_order, InductionQuestion.id)
-        )
-    )
+def active_questions(db: Session, induction_id: uuid.UUID) -> list[InductionQuestion]:
+    """The paper every employee of this induction gets, in its fixed order."""
+    Q = InductionQuestion
+    return list(db.scalars(select(Q).options(selectinload(Q.options)).where(Q.induction_id == induction_id, Q.status == QuestionStatus.ACTIVE).order_by(Q.display_order, Q.id)))
+
+
+def get_question(db: Session, induction: InductionProgramme, question_id: uuid.UUID, lock: bool = False) -> InductionQuestion:
+    """A question of this induction's paper only: an ID from another induction is treated as missing."""
+    query = select(InductionQuestion).where(InductionQuestion.id == question_id, InductionQuestion.induction_id == induction.id)
+    if lock:
+        query = query.with_for_update()
+    q = db.scalar(query)
+    if q is None:
+        raise not_found("This question does not exist in this induction's paper.")
+    return q
 
 
 def _new_code(db: Session, taken: set[str] | None = None) -> str:
@@ -166,13 +179,14 @@ def _set_options(db: Session, q: InductionQuestion, options: list[str], correct:
     db.expire(q, ["options"])
 
 
-def _next_order(db: Session) -> int:
-    return (db.scalar(select(func.max(InductionQuestion.display_order))) or 0) + 1
+def _next_order(db: Session, induction_id: uuid.UUID) -> int:
+    return (db.scalar(select(func.max(InductionQuestion.display_order)).where(InductionQuestion.induction_id == induction_id)) or 0) + 1
 
 
-def create_question(db: Session, body: QuestionIn, actor_id: uuid.UUID, source: str = "FORM") -> InductionQuestion:
-    advisory_lock(db, QUESTIONS_LOCK)
+def create_question(db: Session, induction: InductionProgramme, body: QuestionIn, actor_id: uuid.UUID, source: str = "FORM") -> InductionQuestion:
+    """Added at the end of this induction's paper. The caller holds the induction's row lock."""
     q = InductionQuestion(
+        induction_id=induction.id,
         question_code=_new_code(db),
         topic=body.topic,
         question_type=body.question_type,
@@ -180,21 +194,19 @@ def create_question(db: Session, body: QuestionIn, actor_id: uuid.UUID, source: 
         explanation=body.explanation or None,
         marks=body.marks,
         status=body.status,
-        display_order=_next_order(db),
+        display_order=_next_order(db, induction.id),
         version=1,
         created_by=actor_id,
     )
     db.add(q)
     db.flush()
     _set_options(db, q, body.options, body.correct_option_indexes)
-    record_audit(db, actor_id, "INDUCTION_QUESTION_CREATED", "induction_question", q.id, after={"code": q.question_code, "source": source})
+    record_audit(db, actor_id, "INDUCTION_QUESTION_CREATED", "induction_question", q.id, after={"code": q.question_code, "source": source, "induction_id": str(induction.id)})
     return q
 
 
-def update_question(db: Session, question_id: uuid.UUID, body: QuestionIn, actor_id: uuid.UUID) -> InductionQuestion:
-    q = db.scalar(select(InductionQuestion).where(InductionQuestion.id == question_id).with_for_update())
-    if q is None:
-        raise not_found("This induction question does not exist.")
+def update_question(db: Session, induction: InductionProgramme, question_id: uuid.UUID, body: QuestionIn, actor_id: uuid.UUID) -> InductionQuestion:
+    q = get_question(db, induction, question_id, lock=True)
     if body.expected_version is None:
         raise validation("Reload the question and edit it again.")
     if body.expected_version != q.version:
@@ -212,15 +224,13 @@ def update_question(db: Session, question_id: uuid.UUID, body: QuestionIn, actor
     return q
 
 
-def move_question(db: Session, question_id: uuid.UUID, direction: str, actor_id: uuid.UUID) -> None:
-    """Swaps the question with its neighbour in the paper's order."""
-    advisory_lock(db, QUESTIONS_LOCK)
-    q = db.get(InductionQuestion, question_id)
-    if q is None:
-        raise not_found("This induction question does not exist.")
+def move_question(db: Session, induction: InductionProgramme, question_id: uuid.UUID, direction: str, actor_id: uuid.UUID) -> None:
+    """Swaps the question with its neighbour in this induction's paper. The caller holds the induction's row lock."""
+    q = get_question(db, induction, question_id)
     earlier = direction == "up"
     neighbour = db.scalar(
         select(InductionQuestion)
+        .where(InductionQuestion.induction_id == induction.id)
         .where(InductionQuestion.display_order < q.display_order if earlier else InductionQuestion.display_order > q.display_order)
         .order_by(InductionQuestion.display_order.desc() if earlier else InductionQuestion.display_order)
         .limit(1)
@@ -235,23 +245,35 @@ def move_question(db: Session, question_id: uuid.UUID, direction: str, actor_id:
 # ---------- Question import: the existing seven-field MCQ format ----------
 
 # The Import Centre's row rules are reused unchanged. They need a "selected training" only to label the payload;
-# induction questions belong to the common paper, so a placeholder stands in for it and its fields are dropped.
+# induction questions belong to an induction's paper, so a placeholder stands in for it and its fields are dropped.
 _PAPER = SimpleNamespace(id="induction-paper")
 
 
-def preview_question_rows(db: Session, rows: list[list[str]]) -> dict:
+def answer_letter(cells: dict) -> dict:
+    """Induction files may name the correct answer by its text ("Yearly") instead of its letter. When the text matches
+    exactly one of the four options (case and spacing ignored), the letter is used. Anything else is left as written,
+    so the template's own rule reports it. Induction imports only: the Import Centre still requires a letter."""
+    value = (cells.get("correct") or "").strip()
+    if not value or value.upper() in tuple(qf.LETTERS):
+        return cells
+    key = qf.normalise(value)
+    matches = [i for i, field in enumerate(qf.OPTION_FIELDS) if cells.get(field) and qf.normalise(cells[field]) == key]
+    return {**cells, "correct": qf.LETTERS[matches[0]]} if len(matches) == 1 else cells
+
+
+def preview_question_rows(db: Session, induction: InductionProgramme, rows: list[list[str]]) -> dict:
     """Validates a question file without saving. VALID rows are importable; INVALID rows need correcting;
     DUPLICATE (same question already in the paper or earlier in the file) and CONFLICT (same text, different
     content) rows are skipped, as in the Import Centre."""
     from app.modules.imports import service as import_service
 
     headers = import_service._question_header_map(rows)
-    existing = {qf.content_key(q.question_text): q for q in all_questions(db)}
+    existing = {qf.content_key(q.question_text): q for q in all_questions(db, induction.id)}
     in_file: dict[str, tuple[int, dict]] = {}
     out = []
     first = getattr(rows, "first_data_row", 2)
     for number, row in enumerate(rows[1:], start=first):
-        cells = import_service._cells(row, headers)
+        cells = answer_letter(import_service._cells(row, headers))
         errors, status, payload = import_service._validate_question(cells, set(), db, {"training": _PAPER, "test_type": None})
         if payload is not None:
             payload = {k: payload[k] for k in ("topic", "question_type", "question_text", "options", "correct")}
@@ -275,11 +297,10 @@ def preview_question_rows(db: Session, rows: list[list[str]]) -> dict:
     return {"total_rows": len(out), "valid_rows": counts["VALID"], "invalid_rows": counts["INVALID"], "duplicate_rows": counts["DUPLICATE"], "conflict_rows": counts["CONFLICT"], "ready": counts["VALID"] > 0, "rows": out}
 
 
-def import_question_rows(db: Session, rows: list[list[str]], actor_id: uuid.UUID) -> tuple[dict, list[InductionQuestion]]:
-    """Re-validates under the paper lock and adds every VALID row, in file order, at the end of the paper. Other
-    rows are skipped and reported. Marks 1 and Single choice, as for every import in this format."""
-    advisory_lock(db, QUESTIONS_LOCK)
-    result = preview_question_rows(db, rows)
+def import_question_rows(db: Session, induction: InductionProgramme, rows: list[list[str]], actor_id: uuid.UUID) -> tuple[dict, list[InductionQuestion]]:
+    """Re-validates under the induction's row lock and adds every VALID row, in file order, at the end of its paper.
+    Other rows are skipped and reported. Marks 1 and Single choice, as for every import in this format."""
+    result = preview_question_rows(db, induction, rows)
     if not result["ready"]:
         raise conflict("IMPORT_NOT_READY", "Nothing was imported: no row can be added. Fix the file and validate it again.", _public_preview(result))
     created = []
@@ -290,6 +311,7 @@ def import_question_rows(db: Session, rows: list[list[str]], actor_id: uuid.UUID
         created.append(
             create_question(
                 db,
+                induction,
                 QuestionIn(topic=p["topic"], question_type=p["question_type"], question_text=p["question_text"], options=p["options"], correct_option_indexes=p["correct"], marks=qf.DEFAULT_MARKS),
                 actor_id,
                 source="IMPORT",
@@ -307,9 +329,13 @@ def _public_preview(result: dict) -> dict:
 _KEY = re.compile(r"[^a-z0-9]+")
 
 
+DEFAULT_SECTION = "Induction Experience"
+
+
 class FeedbackQuestionIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    section: str = Field(min_length=1, max_length=160)
+    # L&D no longer enters a section (30 Nov 2026): every question is shown under one heading, as in the reference form.
+    section: str = Field(default=DEFAULT_SECTION, min_length=1, max_length=160)
     text: str = Field(min_length=3, max_length=400)
     control: InductionFeedbackControl = InductionFeedbackControl.SCALE
 
@@ -329,8 +355,9 @@ class FeedbackFormIn(BaseModel):
         return self
 
 
-def current_form(db: Session) -> InductionFeedbackForm | None:
-    return db.scalar(select(InductionFeedbackForm).where(InductionFeedbackForm.is_current.is_(True)))
+def current_form(db: Session, induction_id: uuid.UUID) -> InductionFeedbackForm | None:
+    F = InductionFeedbackForm
+    return db.scalar(select(F).where(F.induction_id == induction_id, F.is_current.is_(True)))
 
 
 def form_view(form: InductionFeedbackForm | None) -> dict | None:
@@ -346,18 +373,20 @@ def form_view(form: InductionFeedbackForm | None) -> dict | None:
     }
 
 
-def save_form(db: Session, body: FeedbackFormIn, actor_id: uuid.UUID) -> InductionFeedbackForm:
-    advisory_lock(db, FORM_LOCK)
-    before = current_form(db)
+def save_form(db: Session, induction: InductionProgramme, body: FeedbackFormIn, actor_id: uuid.UUID) -> InductionFeedbackForm:
+    """A new version of this induction's form only. The caller holds the induction's row lock."""
+    F = InductionFeedbackForm
+    before = current_form(db, induction.id)
     if body.expected_version is not None and body.expected_version != (before.version if before else 0):
         raise conflict("FORM_CHANGED", "Someone saved the feedback form after you opened it. Reload it and make your change again.")
-    version = (db.scalar(select(func.max(InductionFeedbackForm.version))) or 0) + 1
+    version = (db.scalar(select(func.max(F.version)).where(F.induction_id == induction.id)) or 0) + 1
     questions = []
     for index, q in enumerate(body.questions, start=1):
         slug = _KEY.sub("_", q.text.casefold()).strip("_")[:40] or "question"
         questions.append({"key": f"q{index}_{slug}", "section": q.section, "text": q.text, "control": q.control.value})
-    db.execute(update(InductionFeedbackForm).where(InductionFeedbackForm.is_current.is_(True)).values(is_current=False))
+    db.execute(update(F).where(F.induction_id == induction.id, F.is_current.is_(True)).values(is_current=False))
     form = InductionFeedbackForm(
+        induction_id=induction.id,
         version=version,
         questions=questions,
         comment_enabled=body.comment_enabled,
@@ -371,7 +400,7 @@ def save_form(db: Session, body: FeedbackFormIn, actor_id: uuid.UUID) -> Inducti
     except IntegrityError as exc:
         db.rollback()
         raise conflict("FORM_CHANGED", "Someone saved the feedback form at the same moment. Reload it and try again.") from exc
-    record_audit(db, actor_id, "INDUCTION_FEEDBACK_FORM_SAVED", "induction_feedback_form", form.id, before={"version": before.version} if before else None, after={"version": form.version, "questions": len(questions)})
+    record_audit(db, actor_id, "INDUCTION_FEEDBACK_FORM_SAVED", "induction_feedback_form", form.id, before={"version": before.version} if before else None, after={"version": form.version, "questions": len(questions), "induction_id": str(induction.id)})
     return form
 
 
@@ -393,20 +422,21 @@ def answer_label(question: dict, value: int | None) -> str:
 
 # ---------- Readiness ----------
 
-def readiness(db: Session) -> dict:
-    """Whether an employee can start the induction assessment and then give feedback. Every reason is actionable."""
-    settings = current_settings(db)
-    questions = active_questions(db)
-    form = current_form(db)
+def readiness(db: Session, induction_id: uuid.UUID) -> dict:
+    """Whether an employee of this induction can start its assessment and then give feedback. Scoped to the one
+    induction: another induction's configuration never makes this one ready. Every reason is actionable."""
+    settings = current_settings(db, induction_id)
+    questions = active_questions(db, induction_id)
+    form = current_form(db, induction_id)
     assessment_problems = []
     if settings is None:
         assessment_problems.append("Set the assessment rules: duration, pass mark and violation limit.")
     if not questions:
-        assessment_problems.append("Add at least one active question to the common induction paper.")
+        assessment_problems.append("Add at least one active question to this induction's question paper.")
     broken = [q.question_code for q in questions if question_problem(q.question_type, [o.option_text for o in q.options], [i for i, o in enumerate(q.options) if o.is_correct], "English")]
     if broken:
         assessment_problems.append(f"Fix the answer options of {', '.join(broken[:5])}{' and others' if len(broken) > 5 else ''}.")
-    feedback_problems = [] if form and form.questions else ["Create the common induction feedback form (at least one question)."]
+    feedback_problems = [] if form and form.questions else ["Create this induction's feedback form (at least one question)."]
     return {
         "ready": not assessment_problems and not feedback_problems,
         "assessment": {"ready": not assessment_problems, "problems": assessment_problems, "question_count": len(questions), "total_marks": num(sum((q.marks for q in questions), Decimal(0)))},

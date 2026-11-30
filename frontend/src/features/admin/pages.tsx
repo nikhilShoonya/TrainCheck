@@ -10,7 +10,7 @@ import { MonthlyTrend } from "@/features/dashboard/charts";
 import { ActionItem, AssessmentDepartmentBars, DepartmentBars, EvidenceHelp, EvidenceTiles, Glyph, GoodMorning, ImageMetrics, Panel, ScorecardCta, ScoreTag, ViewAll, Welcome } from "@/features/dashboard/widgets";
 import { ReportsHub } from "@/features/reports/ReportView";
 import { ScorecardPage } from "@/features/reports/ScorecardView";
-import { attemptsLabel, completionCounts, filterEmployees, filterTrainings, isTrainingId, retryNote, rowCounts, shortDescription, trainingCompletionHref, trainingsHref, type EnrolmentRow, type SchedulingOutcome } from "@/features/admin/completionView";
+import { assessmentCounts as cardAssessmentCounts, attemptsLabel, completionCounts, filterEmployees, filterTrainings, isTrainingId, retryNote, rowAssessmentCounts, rowCounts, shortDescription, submittedLabel, trainingCompletionHref, trainingsHref, type EnrolmentRow, type SchedulingOutcome } from "@/features/admin/completionView";
 import { allShownSelected, filterPeople, toggleOne, toggleShown } from "@/features/admin/assignView";
 import { canSelectCompletion } from "@/features/admin/bulkCompletion";
 import { BulkCompletionDialog } from "@/features/admin/BulkCompletionDialog";
@@ -1737,6 +1737,7 @@ function CompletionCards() {
                 <section className="course-grid personal-courses completion-cards" aria-label="Trainings">
                   {shown.map((t, i) => {
                     const counts = completionCounts(t);
+                    const assessed = cardAssessmentCounts(t);
                     const attention = t.pending_scheduling_count + t.unavailable_count;
                     return (
                       <article className="panel course-card completion-card training-card" key={t.id} aria-labelledby={`completion-${t.id}`}>
@@ -1769,7 +1770,11 @@ function CompletionCards() {
                             <progress max={counts.assigned} value={counts.recorded} aria-label={`${counts.recorded} of ${counts.assigned} employees completed`} />
                           </div>
                         ) : null}
-                        <small className="completion-note">Attendance-based. Assessment results are shown per employee.</small>
+                        <p className="training-card-assessment">
+                          <span>Assessment submitted</span>
+                          <strong aria-label={`${assessed.submitted} of ${assessed.assigned} assigned employees submitted the assessment`}>{submittedLabel(assessed)}</strong>
+                        </p>
+                        <small className="completion-note">Attendance-based. Assessment submission is counted separately.</small>
                         {attention ? (
                           <div className="course-next">
                             <strong>Assessment needs attention for {attention} employee(s)</strong>
@@ -1798,6 +1803,39 @@ function CompletionCards() {
         }}
       </Loaded>
     </>
+  );
+}
+
+/** The training's five summary counts: three for training completion, two for the assessment. Each is per assigned
+    employee. Failed carries a restrained red accent, stronger only when someone has failed. */
+function CompletionSummary({ completion, assessment }: { completion: ReturnType<typeof rowCounts>; assessment: ReturnType<typeof rowAssessmentCounts> }) {
+  const items: { label: string; value: ReactNode; note: string; className?: string }[] = [
+    { label: "Assigned employees", value: completion.assigned, note: "Live assignments for this training" },
+    { label: "Completion recorded", value: completion.recorded, note: "Training completion, not assessment" },
+    { label: "Completion awaiting", value: completion.awaiting, note: "Completion not yet recorded" },
+    {
+      label: "Assessment submitted",
+      value: (
+        <>
+          {assessment.submitted}
+          <small>/{assessment.assigned}</small>
+        </>
+      ),
+      note: "Assigned employees who submitted",
+      className: "assessment",
+    },
+    { label: "Assessment failed", value: assessment.failed, note: "Employees whose latest result is a fail", className: `failed${assessment.failed ? " has-failed" : ""}` },
+  ];
+  return (
+    <dl className="completion-summary" aria-label="Training summary">
+      {items.map((item) => (
+        <div key={item.label} className={item.className}>
+          <dt>{item.label}</dt>
+          <dd className="value">{item.value}</dd>
+          <dd className="note">{item.note}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -1906,7 +1944,7 @@ function TrainingEmployees({ training, eyebrow }: { training: TrainingAdmin; eye
         </div>
       ) : null}
       {state.data ? <SchedulingAttention rows={state.data.map(latest)} onChanged={() => void state.reload()} /> : null}
-      <section className="panel">
+      <section className="panel completion-panel">
         <Loaded state={state}>
           {(all) => {
             if (!all.length)
@@ -1918,7 +1956,9 @@ function TrainingEmployees({ training, eyebrow }: { training: TrainingAdmin; eye
                   </div>
                 </>
               );
+            // Every summary count uses all assigned rows, never the searched or paged ones.
             const counts = rowCounts(all.map(latest));
+            const assessed = rowAssessmentCounts(all);
             const rows = filterEmployees(all.map(latest), search);
             // Selection follows the individual action; the completion API validates training status on confirmation.
             const selectable = rows.filter((e) => canSelectCompletion(e) || canWaiveAssessment(e));
@@ -1929,13 +1969,7 @@ function TrainingEmployees({ training, eyebrow }: { training: TrainingAdmin; eye
             const allSelected = selectable.length > 0 && selectable.every((e) => selected.has(e.id));
             return (
               <>
-                <Metrics
-                  items={[
-                    ["Assigned employees", counts.assigned, "Live assignments for this training"],
-                    ["Completion recorded", counts.recorded, "Training completion, not assessment"],
-                    ["Completion awaiting", counts.awaiting, "Completion not yet recorded"],
-                  ]}
-                />
+                <CompletionSummary completion={counts} assessment={assessed} />
                 <form className="filters" role="search" aria-label="Employees" onSubmit={(e) => e.preventDefault()}>
                   <TextField label="Search employees" name="employee_search" type="search" placeholder="Name or employee code" autoComplete="off" value={search} onChange={(e) => { setSearch(e.target.value); setSelected(new Set()); }} />
                 </form>

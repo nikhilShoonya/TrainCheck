@@ -28,44 +28,53 @@ from app.modules.reports import exports
 router = APIRouter(route_class=ReleasingRoute, prefix="/admin", tags=["Induction (L&D)"])
 
 
-# ---------- Common configuration (main Induction page) ----------
+# ---------- The induction's own configuration (its Assessment and Feedback Form tabs) ----------
+# Every route is scoped to the induction in the path; a question ID from another induction is treated as missing.
+# Writes hold the induction's row lock, so its versions are numbered one at a time and never touch another induction.
 
-def _overview(db: Session) -> dict:
+def _configuration(db: Session, induction: InductionProgramme) -> dict:
     return {
-        "readiness": configuration.readiness(db),
-        "settings": configuration.settings_view(configuration.current_settings(db)),
-        "feedback_form": configuration.form_view(configuration.current_form(db)),
+        "induction": {"id": str(induction.id), "name": induction.name, "status": induction.status},
+        "readiness": configuration.readiness(db, induction.id),
+        "settings": configuration.settings_view(configuration.current_settings(db, induction.id)),
+        "feedback_form": configuration.form_view(configuration.current_form(db, induction.id)),
     }
 
 
-@router.get("/induction/overview")
-def overview(_: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    return ok(_overview(db))
+@router.get("/inductions/{induction_id}/configuration")
+def get_configuration(induction_id: uuid.UUID, _: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    return ok(_configuration(db, get_induction(db, induction_id)))
 
 
-@router.put("/induction/assessment/settings")
-def save_settings(body: configuration.SettingsIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    configuration.save_settings(db, body, user.id)
+@router.put("/inductions/{induction_id}/assessment/settings")
+def save_settings(induction_id: uuid.UUID, body: configuration.SettingsIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    induction = get_induction(db, induction_id, lock=True)
+    configuration.save_settings(db, induction, body, user.id)
     db.commit()
-    return ok(_overview(db))
+    return ok(_configuration(db, get_induction(db, induction_id)))
 
 
-@router.get("/induction/questions")
-def list_questions(_: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    return ok({"questions": [configuration.question_view(q) for q in configuration.all_questions(db)], "readiness": configuration.readiness(db)})
+@router.get("/inductions/{induction_id}/questions")
+def list_questions(induction_id: uuid.UUID, _: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    induction = get_induction(db, induction_id)
+    return ok({
+        "induction": {"id": str(induction.id), "name": induction.name, "status": induction.status},
+        "questions": [configuration.question_view(q) for q in configuration.all_questions(db, induction.id)],
+        "readiness": configuration.readiness(db, induction.id),
+    })
 
 
-@router.post("/induction/questions")
-def create_question(body: configuration.QuestionIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    q = configuration.create_question(db, body, user.id)
+@router.post("/inductions/{induction_id}/questions")
+def create_question(induction_id: uuid.UUID, body: configuration.QuestionIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    q = configuration.create_question(db, get_induction(db, induction_id, lock=True), body, user.id)
     db.commit()
     db.refresh(q)
     return ok(configuration.question_view(q))
 
 
-@router.patch("/induction/questions/{question_id}")
-def update_question(question_id: uuid.UUID, body: configuration.QuestionIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    q = configuration.update_question(db, question_id, body, user.id)
+@router.patch("/inductions/{induction_id}/questions/{question_id}")
+def update_question(induction_id: uuid.UUID, question_id: uuid.UUID, body: configuration.QuestionIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    q = configuration.update_question(db, get_induction(db, induction_id), question_id, body, user.id)
     db.commit()
     db.refresh(q)
     return ok(configuration.question_view(q))
@@ -75,9 +84,9 @@ class MoveIn(BaseModel):
     direction: Literal["up", "down"]
 
 
-@router.post("/induction/questions/{question_id}/move")
-def move_question(question_id: uuid.UUID, body: MoveIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    configuration.move_question(db, question_id, body.direction, user.id)
+@router.post("/inductions/{induction_id}/questions/{question_id}/move")
+def move_question(induction_id: uuid.UUID, question_id: uuid.UUID, body: MoveIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    configuration.move_question(db, get_induction(db, induction_id, lock=True), question_id, body.direction, user.id)
     db.commit()
     return ok({"moved": True})
 
@@ -90,35 +99,32 @@ def _question_rows(file: UploadFile) -> list[list[str]]:
     return parsing.read_table(file.filename or "upload", content, limit, allow_pdf=True)
 
 
-@router.post("/induction/questions/import/preview", dependencies=[expensive("import")])
-def preview_question_import(file: UploadFile = File(...), _: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    """Validates only: nothing is saved."""
+@router.post("/inductions/{induction_id}/questions/import/preview", dependencies=[expensive("import")])
+def preview_question_import(induction_id: uuid.UUID, file: UploadFile = File(...), _: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    """Validates against this induction's paper only: nothing is saved."""
+    induction = get_induction(db, induction_id)
     rows = _question_rows(file)
-    result = configuration.preview_question_rows(db, rows)
+    result = configuration.preview_question_rows(db, induction, rows)
     db.rollback()
     return ok({"file_name": file.filename, **configuration._public_preview(result)})
 
 
-@router.post("/induction/questions/import", dependencies=[expensive("import")])
-def confirm_question_import(file: UploadFile = File(...), user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    """Validated again under the paper lock; VALID rows are added, the rest are skipped and reported."""
+@router.post("/inductions/{induction_id}/questions/import", dependencies=[expensive("import")])
+def confirm_question_import(induction_id: uuid.UUID, file: UploadFile = File(...), user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    """Validated again under the induction's lock; VALID rows are added to its paper, the rest are skipped and reported."""
     rows = _question_rows(file)
-    result, created = configuration.import_question_rows(db, rows, user.id)
-    record_audit(db, user.id, "INDUCTION_QUESTIONS_IMPORTED", "induction_question_import", None, after={"file_name": (file.filename or "")[:255], "created": len(created)})
+    induction = get_induction(db, induction_id, lock=True)
+    result, created = configuration.import_question_rows(db, induction, rows, user.id)
+    record_audit(db, user.id, "INDUCTION_QUESTIONS_IMPORTED", "induction_question_import", None, after={"file_name": (file.filename or "")[:255], "created": len(created), "induction_id": str(induction.id)})
     db.commit()
     return ok({"file_name": file.filename, "created": len(created), **result})
 
 
-@router.get("/induction/feedback-form")
-def get_form(_: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    return ok(_overview(db))
-
-
-@router.put("/induction/feedback-form")
-def save_form(body: configuration.FeedbackFormIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    configuration.save_form(db, body, user.id)
+@router.put("/inductions/{induction_id}/feedback-form")
+def save_form(induction_id: uuid.UUID, body: configuration.FeedbackFormIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    configuration.save_form(db, get_induction(db, induction_id, lock=True), body, user.id)
     db.commit()
-    return ok(_overview(db))
+    return ok(_configuration(db, get_induction(db, induction_id)))
 
 
 # ---------- Induction cards ----------

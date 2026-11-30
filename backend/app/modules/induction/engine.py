@@ -8,11 +8,12 @@ The one-time rule: an employee has at most one assignment, one attempt and one f
 each table). Starting locks the assignment row, so duplicate or concurrent starts return the same attempt. There is
 no retake: a submitted, timed-out or violation-ended attempt is final.
 """
+import unicodedata
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -43,8 +44,33 @@ from app.modules.assessment.service import INCIDENT_MERGE_SECONDS, is_pass, trun
 from app.modules.induction import configuration
 from app.modules.induction.common import batch_label
 
-ASSESSMENT_TITLE = "Common Induction Assessment"
 FINISHED = (AttemptStatus.SUBMITTED, AttemptStatus.TIMED_OUT)
+
+# The Induction Feedback Form's fixed wording (30 Nov 2026). Induction only: Training feedback is unchanged.
+FORM_DESCRIPTION = "When you submit this form, it will not automatically collect your details like name and email address unless you provide it yourself."
+ACKNOWLEDGEMENT = "I confirm that this feedback reflects my induction experience."
+MAX_SIGNATURE = 120
+# Letters of any script (with their combining marks, as in Devanagari), separated by single spaces, apostrophes,
+# hyphens or full stops: "Aarav Sharma", "Anne-Marie O'Neil", "J. R. Rao". No digits or symbols: a typed name.
+SEPARATORS = " '.-"
+
+
+def is_typed_name(name: str) -> bool:
+    if not name or unicodedata.category(name[0])[0] != "L":
+        return False
+    previous = name[0]
+    for char in name[1:]:
+        kind = unicodedata.category(char)[0]
+        if kind not in ("L", "M") and char not in SEPARATORS:
+            return False
+        if char in SEPARATORS and previous in SEPARATORS and not (previous == "." and char == " "):
+            return False
+        previous = char
+    return previous not in " '-" and sum(1 for c in name if unicodedata.category(c)[0] == "L") >= 2
+
+
+def assessment_title(induction) -> str:
+    return f"{induction.name} Assessment"
 
 
 # ---------- Lookups ----------
@@ -104,15 +130,17 @@ def start_attempt(db: Session, employee_id: uuid.UUID, acknowledged: bool, now: 
         raise conflict("INDUCTION_ALREADY_TAKEN", "You have already taken the induction assessment. It can be taken only once.", {"attempt_id": str(existing.id)})
     if assignment.induction.status == InductionStatus.ARCHIVED:
         raise conflict("INDUCTION_ARCHIVED", "This induction has been archived, so its assessment is not available. Contact L&D.")
-    ready = configuration.readiness(db)
+    ready = configuration.readiness(db, assignment.induction_id)  # This induction's own configuration only.
     if not ready["ready"]:
         raise ApiError(422, "INDUCTION_NOT_READY", "The induction assessment is not ready yet. L&D has been notified. You can keep using TrainCheck until it is ready.")
     if not acknowledged:
         raise validation("Confirm that you have read and understood the instructions.")
 
-    settings = configuration.current_settings(db)
-    form = configuration.current_form(db)
-    questions = configuration.active_questions(db)
+    # Frozen here for this employee: the rules (copied into the snapshot), each question (snapshotted below) and the
+    # feedback form version (on the assignment). Later edits to the induction change none of them.
+    settings = configuration.current_settings(db, assignment.induction_id)
+    form = configuration.current_form(db, assignment.induction_id)
+    questions = configuration.active_questions(db, assignment.induction_id)
     attempt = InductionAttempt(
         assignment_id=assignment.id,
         employee_id=employee_id,
@@ -151,7 +179,7 @@ def start_attempt(db: Session, employee_id: uuid.UUID, acknowledged: bool, now: 
     assignment.status = InductionAssignmentStatus.IN_PROGRESS
     assignment.feedback_form_id = form.id  # Frozen: later form edits never change what this employee is asked.
     db.flush()
-    record_audit(db, None, "INDUCTION_ATTEMPT_STARTED", "induction_attempt", attempt.id, after={"assignment_id": str(assignment.id), "settings_version": settings.version, "feedback_form_version": form.version})
+    record_audit(db, None, "INDUCTION_ATTEMPT_STARTED", "induction_attempt", attempt.id, after={"assignment_id": str(assignment.id), "induction_id": str(assignment.induction_id), "settings_version": settings.version, "feedback_form_version": form.version})
     return attempt
 
 
@@ -346,7 +374,7 @@ def attempt_view(db: Session, attempt: InductionAttempt) -> dict:
         "attempt_id": str(attempt.id),
         "obligation_id": str(attempt.assignment_id),
         "assessment_type": "INDUCTION",
-        "training_title": ASSESSMENT_TITLE,
+        "training_title": assessment_title(attempt.induction),
         "attempt_number": 1,
         "max_attempts": 1,
         "status": attempt.status,
@@ -420,7 +448,7 @@ def result_view(db: Session, attempt: InductionAttempt) -> dict:
     return {
         **result_facts(db, attempt),
         "assessment_type": "INDUCTION",
-        "training_title": ASSESSMENT_TITLE,
+        "training_title": assessment_title(assignment.induction),
         "induction_name": assignment.induction.name,
         "batch_label": batch_label(assignment.batch),
         "attempt_number": 1,
@@ -436,8 +464,21 @@ def result_view(db: Session, attempt: InductionAttempt) -> dict:
 # ---------- Feedback ----------
 
 class FeedbackIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     ratings: dict[str, int] = Field(max_length=configuration.MAX_FEEDBACK_QUESTIONS)
     comment: str | None = Field(default=None, max_length=configuration.MAX_COMMENT)
+    acknowledged: bool = False  # The User Acknowledgement checkbox.
+    signature_name: str | None = Field(default=None, max_length=MAX_SIGNATURE * 2)  # The typed-name e-signature.
+
+
+def clean_signature(value: str | None) -> str:
+    """The typed full name, with surrounding and repeated spaces removed. Refused unless it reads as a name."""
+    name = " ".join((value or "").split())
+    if not name:
+        raise validation("Sign the form: select E-sign and type your full name.")
+    if len(name) < 2 or len(name) > MAX_SIGNATURE or not is_typed_name(name):
+        raise validation(f"Type your full name using letters only (2–{MAX_SIGNATURE} characters).")
+    return name
 
 
 def _form_for(db: Session, assignment: InductionAssignment) -> InductionFeedbackForm | None:
@@ -454,6 +495,11 @@ def feedback_view(db: Session, assignment: InductionAssignment) -> dict:
         "submitted": submitted is not None,
         "submitted_at": iso(submitted.submitted_at) if submitted else None,
         "training_title": assignment.induction.name,
+        "induction_name": assignment.induction.name,
+        "description": FORM_DESCRIPTION,
+        "acknowledgement": ACKNOWLEDGEMENT,
+        "signature_name": submitted.signature_name if submitted else None,
+        "signed_at": iso(submitted.signed_at) if submitted else None,
         "form_version": submitted.form_version if submitted else (form.version if form else None),
         "questions": configuration.form_questions_for_employee(snapshot["questions"]) if snapshot else [],
         "comment_enabled": bool(snapshot and snapshot["comment_enabled"]),
@@ -483,6 +529,9 @@ def submit_feedback(db: Session, employee_id: uuid.UUID, body: FeedbackIn, now: 
     comment = (body.comment or "").strip() or None
     if comment and not form.comment_enabled:
         raise validation("This feedback form does not take comments.")
+    if not body.acknowledged:
+        raise validation("Confirm that this feedback reflects your induction experience.")
+    signature = clean_signature(body.signature_name)
     feedback = InductionFeedback(
         employee_id=employee_id,
         assignment_id=assignment.id,
@@ -495,6 +544,9 @@ def submit_feedback(db: Session, employee_id: uuid.UUID, body: FeedbackIn, now: 
         ratings={k: body.ratings[k] for k in keys},
         comment_text=comment,
         submitted_at=now,
+        acknowledged_at=now,
+        signature_name=signature,
+        signed_at=now,  # Server time when the signed form was accepted.
     )
     try:
         with db.begin_nested():  # Added inside the savepoint: begin_nested() flushes pending objects first.

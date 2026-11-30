@@ -1,8 +1,9 @@
 "use client";
 
-/* A selected induction (UI-02): Create Batch, Add Employee and Assign Employees, with Batches, Employees and Records
-   tabs. Records has Assessment Records and Feedback Form Records. Every list, count, filter and export is scoped to
-   this induction by the server. */
+/* A selected induction (UI-02): Create Batch, Add Employee and Assign Employees, with Batches, Employees, Assessment,
+   Feedback Form and Records tabs. Assessment and Feedback Form are this induction's own configuration (30 Nov 2026).
+   Records has Assessment Records and Feedback Form Records. Every list, count, filter and export is scoped to this
+   induction by the server. */
 
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -31,6 +32,7 @@ import type {
   OrgUnit,
 } from "@/lib/types";
 import { dateTime, day, duration } from "@/lib/utils";
+import { AssessmentTab, FeedbackFormTab, ReadinessNotice, useInductionConfiguration } from "./InductionConfiguration";
 import { InductionForm, Tabs } from "./InductionHome";
 import {
   asDetailTab,
@@ -90,6 +92,7 @@ function Detail({ id }: { id: string }) {
   const cards = params.get("cards");
   const induction = useApi<InductionCard>(`/admin/inductions/${id}`);
   const batches = useApi<InductionBatchRow[]>(`/admin/inductions/${id}/batches`);
+  const config = useInductionConfiguration(id);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [assignBatch, setAssignBatch] = useState<string | undefined>(undefined);
   const [outcome, setOutcome] = useState<InductionAssignResult | null>(null);
@@ -101,6 +104,7 @@ function Detail({ id }: { id: string }) {
   const refresh = () => {
     void induction.reload();
     void batches.reload();
+    void config.reload();
   };
   return (
     <>
@@ -137,6 +141,7 @@ function Detail({ id }: { id: string }) {
         }
       />
       {archived ? <div className="notice left">This induction is archived. Its records stay available; reactivate it in Edit details to add batches, employees or assignments.</div> : null}
+      <ReadinessNotice config={config} onOpen={(next) => go(next)} />
       <Tabs tabs={DETAIL_TABS} current={tab} onChange={(next) => go(next)} label={i.name} />
       {tab === "batches" ? (
         <BatchesTab
@@ -150,6 +155,10 @@ function Detail({ id }: { id: string }) {
         />
       ) : tab === "employees" ? (
         <EmployeesTab id={id} batches={batches.data ?? []} initialBatch={params.get("batch") ?? ""} archived={archived} onChanged={refresh} />
+      ) : tab === "assessment" ? (
+        <AssessmentTab induction={i} config={config} onSaved={refresh} />
+      ) : tab === "feedback" ? (
+        <FeedbackFormTab induction={i} config={config} onSaved={refresh} />
       ) : (
         <RecordsTab induction={i} batches={batches.data ?? []} />
       )}
@@ -764,7 +773,7 @@ function FeedbackRecords({ induction, filters, change }: { induction: InductionC
           filters={filters}
           change={change}
           total={page.total}
-          columns={[{ label: "Employee", sort: "employee" }, { label: "Batch", sort: "batch" }, { label: "Submitted on", sort: "submitted_on" }, { label: "Form version", sort: "version" }, { label: "Average rating" }, { label: "Comment" }, { label: "Action" }]}
+          columns={[{ label: "Employee", sort: "employee" }, { label: "Batch", sort: "batch" }, { label: "Submitted on", sort: "submitted_on" }, { label: "Form version", sort: "version" }, { label: "Average rating" }, { label: "Comment" }, { label: "E-signature" }, { label: "Action" }]}
           rows={page.rows.map((r) => [
             <div key="e">
               <strong>{r.employee.full_name}</strong>
@@ -776,6 +785,7 @@ function FeedbackRecords({ induction, filters, change }: { induction: InductionC
             `Version ${r.form_version}`,
             r.average_rating === null ? "—" : `${r.average_rating} / 5`,
             r.has_comment ? "Yes" : "—",
+            r.signature_name ? <span key="s" className="induction-signature-cell">{r.signature_name}</span> : "—",
             <Btn key="v" onClick={() => setOpen(r)}>
               View answers<span className="sr-only"> of {r.employee.full_name}</span>
             </Btn>,
@@ -787,7 +797,7 @@ function FeedbackRecords({ induction, filters, change }: { induction: InductionC
           <p className="small">
             {open.employee.employee_code} · {open.batch.label} · Submitted {dateTime(open.submitted_at)} · Form version {open.form_version}
           </p>
-          <Answers answers={open.answers} comment={open.comment} commentLabel={open.comment_label} />
+          <Answers answers={open.answers} comment={open.comment} commentLabel={open.comment_label} signed={open} />
           <div className="dialog-actions">
             <Btn kind="primary" onClick={() => setOpen(null)}>
               Close
@@ -807,13 +817,29 @@ function useBeyondLastPage(page: InductionPage<unknown> | null, filters: RecordF
   }, [last, filters.page, change]);
 }
 
-function Answers({ answers, comment, commentLabel }: { answers: InductionAnswer[]; comment: string | null; commentLabel: string | null }) {
+type Signed = { acknowledged_at: string | null; signature_name: string | null; signed_at: string | null };
+
+function Answers({ answers, comment, commentLabel, signed }: { answers: InductionAnswer[]; comment: string | null; commentLabel: string | null; signed: Signed }) {
   return (
     <>
       <DataTable all headers={["Section", "Question", "Answer"]} rows={answers.map((a) => [a.section, a.question, <strong key="a">{a.answer}</strong>])} />
       <p>
         <strong>{commentLabel || "Comments"}:</strong> {comment || "No comment."}
       </p>
+      {signed.signature_name ? (
+        <div className="induction-signed">
+          <p className="small">
+            <strong>User Acknowledgement:</strong> confirmed{signed.acknowledged_at ? ` ${dateTime(signed.acknowledged_at)}` : ""}.
+          </p>
+          <span className="small">E-signature</span>
+          <div className="induction-signature" role="img" aria-label={`E-signature: ${signed.signature_name}`}>
+            <span aria-hidden="true">{signed.signature_name}</span>
+          </div>
+          <small>Signed {signed.signed_at ? dateTime(signed.signed_at) : "—"}</small>
+        </div>
+      ) : (
+        <p className="small">Submitted before acknowledgement and e-signature were introduced.</p>
+      )}
     </>
   );
 }
@@ -882,7 +908,7 @@ function RecordDialog({ induction, assignmentId, onClose }: { induction: Inducti
                   <p className="small">
                     Submitted {dateTime(r.feedback.submitted_at)} · Form version {r.feedback.form_version}
                   </p>
-                  <Answers answers={r.feedback.answers} comment={r.feedback.comment} commentLabel={r.feedback.comment_label} />
+                  <Answers answers={r.feedback.answers} comment={r.feedback.comment} commentLabel={r.feedback.comment_label} signed={r.feedback} />
                 </>
               ) : (
                 <p className="small">{a?.submitted_at ? "Feedback pending: the employee is asked for it before opening their workspace." : "Asked after the assessment is submitted."}</p>

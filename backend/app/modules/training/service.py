@@ -24,6 +24,7 @@ from app.core.enums import (
     EmploymentStatus,
     EnrolmentStatus,
     ObligationStatus,
+    ResultStatus,
     RetrainingFlag,
     SubmissionReason,
     TargetScope,
@@ -282,6 +283,33 @@ def current_post_obligation(enrolment: Enrolment) -> AssessmentObligation | None
     the loaded obligations. None while the cycle's completion, and so its assessment, is still awaited."""
     post = [o for o in enrolment.obligations if o.assessment_type == AssessmentType.POST_TEST and o.training_cycle == enrolment.training_cycle]
     return max(post, key=lambda o: o.cycle_number) if post else None
+
+
+GRADED_ATTEMPT_STATUSES = (AttemptStatus.SUBMITTED, AttemptStatus.TIMED_OUT)
+
+
+def latest_post_result(enrolment: Enrolment) -> str | None:
+    """The employee's latest graded post-test result for this training (PASSED or NOT_PASSED), across every training
+    cycle, or None if they have never submitted one. Pre-tests, attempts still running or cancelled, and waived
+    assessments without an attempt are not results. A later pass replaces an earlier fail, and a later fail (for
+    example after re-training) replaces an earlier pass. Needs the enrolment's obligations and their attempts loaded."""
+    graded = [
+        (a.submitted_at, o.training_cycle, o.cycle_number, a.attempt_number, a.result_status)
+        for o in enrolment.obligations
+        if o.assessment_type == AssessmentType.POST_TEST
+        for a in o.attempts
+        if a.status in GRADED_ATTEMPT_STATUSES and a.result_status is not None and a.submitted_at is not None
+    ]
+    # Submission time first; equal times fall back to the cycle and attempt order.
+    return max(graded)[4] if graded else None
+
+
+def assessment_counts(enrolments: list[Enrolment]) -> dict[str, int]:
+    """Per assigned employee (one live enrolment each), not per attempt: how many have submitted the assessment
+    (passed or failed), and how many whose latest graded result is a fail. The same rule for the Training Completion
+    cards and the training's employee page."""
+    results = [latest_post_result(e) for e in enrolments]
+    return {"submitted": sum(1 for r in results if r is not None), "failed": sum(1 for r in results if r == ResultStatus.NOT_PASSED)}
 
 
 def alert_not_scheduled(db: Session, training: Training, readiness: Readiness, now: datetime) -> None:

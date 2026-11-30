@@ -881,12 +881,14 @@ class InductionBatchMember(Base):
 
 
 class InductionAssessmentSettings(Base):
-    """Module-wide assessment rules, saved as numbered versions. Attempts copy the version they start with.
-    Exactly one attempt is allowed, so there is no attempts setting."""
+    """One induction's assessment rules, saved as numbered versions per induction. Attempts copy the version they
+    start with. Exactly one attempt is allowed, so there is no attempts setting. induction_id is null only on the
+    versions of the former common configuration (before 30 Nov 2026), kept for the attempts that used them."""
 
     __tablename__ = "induction_assessment_settings"
     id: Mapped[uuid.UUID] = uuid_pk()
-    version: Mapped[int] = mapped_column(Integer, unique=True)
+    induction_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("induction_programmes.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
     duration_seconds: Mapped[int] = mapped_column(Integer)
     pass_mark_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2))
     violation_limit: Mapped[int] = mapped_column(Integer)
@@ -895,7 +897,8 @@ class InductionAssessmentSettings(Base):
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("user_accounts.id"))
     created_at: Mapped[datetime] = created_at()
     __table_args__ = (
-        Index("uq_induction_settings_current", "is_current", unique=True, postgresql_where=text("is_current")),
+        UniqueConstraint("induction_id", "version", name="uq_induction_settings_version"),
+        Index("uq_induction_settings_current", "induction_id", unique=True, postgresql_where=text("is_current")),
         CheckConstraint("duration_seconds > 0", name="ck_induction_settings_duration"),
         CheckConstraint("pass_mark_percent >= 0 AND pass_mark_percent <= 100", name="ck_induction_settings_pass_mark"),
         CheckConstraint("violation_limit > 0", name="ck_induction_settings_violations"),
@@ -903,10 +906,12 @@ class InductionAssessmentSettings(Base):
 
 
 class InductionQuestion(Base, Timestamped):
-    """A question of the one common induction paper. Separate from the Training question bank."""
+    """A question of one induction's paper. Separate from the Training question bank. induction_id is null only on the
+    questions of the former common paper, kept because started attempts refer to them."""
 
     __tablename__ = "induction_questions"
     id: Mapped[uuid.UUID] = uuid_pk()
+    induction_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("induction_programmes.id"), index=True)
     question_code: Mapped[str] = mapped_column(String(60), unique=True)
     topic: Mapped[str] = mapped_column(String(160))
     question_type: Mapped[str] = mapped_column(String(20))
@@ -933,18 +938,23 @@ class InductionQuestionOption(Base):
 
 
 class InductionFeedbackForm(Base):
-    """The common induction feedback form, saved as numbered versions. Answers keep the version they were given on."""
+    """One induction's feedback questions, saved as numbered versions per induction. Answers keep the version they
+    were given on. induction_id is null only on versions of the former common form, kept for their answers."""
 
     __tablename__ = "induction_feedback_forms"
     id: Mapped[uuid.UUID] = uuid_pk()
-    version: Mapped[int] = mapped_column(Integer, unique=True)
+    induction_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("induction_programmes.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
     questions: Mapped[list[dict[str, Any]]] = mapped_column(JSON)  # [{"key", "section", "text", "control"}]
     comment_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     comment_label: Mapped[str | None] = mapped_column(String(300))
     is_current: Mapped[bool] = mapped_column(Boolean, default=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("user_accounts.id"))
     created_at: Mapped[datetime] = created_at()
-    __table_args__ = (Index("uq_induction_feedback_form_current", "is_current", unique=True, postgresql_where=text("is_current")),)
+    __table_args__ = (
+        UniqueConstraint("induction_id", "version", name="uq_induction_feedback_form_version"),
+        Index("uq_induction_feedback_form_current", "induction_id", unique=True, postgresql_where=text("is_current")),
+    )
 
 
 class InductionAssignment(Base, Timestamped):
@@ -1061,6 +1071,10 @@ class InductionFeedback(Base):
     ratings: Mapped[dict[str, int]] = mapped_column(JSON)
     comment_text: Mapped[str | None] = mapped_column(Text)
     submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    # The User Acknowledgement and typed-name e-signature (30 Nov 2026). Null on submissions made before them.
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    signature_name: Mapped[str | None] = mapped_column(String(120))
+    signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     employee: Mapped[Employee] = relationship()
 
 

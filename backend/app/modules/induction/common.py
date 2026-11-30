@@ -1,7 +1,7 @@
 """Small shared pieces of the Induction module: labels, locks and lookups."""
 import uuid
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.enums import InductionAssignmentStatus
@@ -16,18 +16,6 @@ STATUS_LABEL = {
     InductionAssignmentStatus.FEEDBACK_PENDING: "Feedback pending",
     InductionAssignmentStatus.COMPLETED: "Completed",
 }
-
-# Advisory lock keys (pg_advisory_xact_lock): versions of the common configuration are numbered one at a time.
-SETTINGS_LOCK = 7_420_001
-FORM_LOCK = 7_420_002
-QUESTIONS_LOCK = 7_420_003
-
-
-def advisory_lock(db: Session, key: int) -> None:
-    """Held until the transaction ends. A no-op on databases without advisory locks."""
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
-
 
 def month_label(year: int, month: int) -> str:
     return f"{MONTHS[month - 1]} {year}"

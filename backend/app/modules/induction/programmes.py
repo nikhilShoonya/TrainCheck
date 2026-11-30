@@ -28,7 +28,7 @@ from app.models import (
     InductionProgramme,
     Trainer,
 )
-from app.modules.induction import engine
+from app.modules.induction import configuration, engine
 from app.modules.induction.common import STATUS_LABEL, batch_label, batch_view
 from app.modules.organisation.people import is_learner
 
@@ -130,7 +130,7 @@ def _counts(db: Session, induction_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict
     return out
 
 
-def induction_view(induction: InductionProgramme, counts: dict | None = None) -> dict:
+def induction_view(induction: InductionProgramme, counts: dict | None = None, ready: bool | None = None) -> dict:
     return {
         "id": str(induction.id),
         "induction_code": induction.induction_code,
@@ -141,6 +141,8 @@ def induction_view(induction: InductionProgramme, counts: dict | None = None) ->
         "trainer": {"id": str(induction.trainer.id), "name": induction.trainer.name} if induction.trainer else None,
         "status": induction.status,
         "counts": counts,
+        # Whether this induction's own assessment and feedback form are configured (employees can start).
+        "configuration_ready": ready,
         "created_at": iso(induction.created_at),
     }
 
@@ -148,11 +150,11 @@ def induction_view(induction: InductionProgramme, counts: dict | None = None) ->
 def list_inductions(db: Session) -> list[dict]:
     inductions = db.scalars(select(InductionProgramme).options(joinedload(InductionProgramme.department), joinedload(InductionProgramme.trainer)).order_by(InductionProgramme.status, InductionProgramme.name, InductionProgramme.id)).unique().all()
     counts = _counts(db, [i.id for i in inductions]) if inductions else {}
-    return [induction_view(i, counts.get(i.id)) for i in inductions]
+    return [induction_view(i, counts.get(i.id), configuration.readiness(db, i.id)["ready"]) for i in inductions]
 
 
 def detail(db: Session, induction: InductionProgramme) -> dict:
-    return induction_view(induction, _counts(db, [induction.id])[induction.id])
+    return induction_view(induction, _counts(db, [induction.id])[induction.id], configuration.readiness(db, induction.id)["ready"])
 
 
 def require_active(induction: InductionProgramme) -> None:

@@ -368,6 +368,10 @@ export interface TrainingAdmin {
   refresher_url: string | null;
   assigned_count: number;
   completed_count: number;
+  /** Assigned employees who submitted the assessment (passed or failed), counted once each. */
+  assessment_submitted_count?: number;
+  /** Assigned employees whose latest graded assessment result is a fail. */
+  assessment_failed_count?: number;
   config: ConfigView | null;
   /** The organisation timezone (working calendar). */
   timezone?: string;
@@ -470,6 +474,8 @@ export interface InductionCard {
   trainer: { id: string; name: string } | null;
   status: "ACTIVE" | "ARCHIVED";
   counts: { assigned: number; completed: number; pending: number; assessment_submitted: number; batches: number; members: number } | null;
+  /** This induction's own assessment and feedback form are configured, so its employees can start. */
+  configuration_ready?: boolean | null;
   created_at: string;
 }
 
@@ -506,7 +512,9 @@ export interface InductionForm {
   created_at: string | null;
 }
 
+/** GET /admin/inductions/{id}/configuration: one induction's own rules, feedback form and readiness. */
 export interface InductionOverview {
+  induction: { id: string; name: string; status: "ACTIVE" | "ARCHIVED" };
   readiness: InductionReadiness;
   settings: InductionSettings | null;
   feedback_form: InductionForm | null;
@@ -641,6 +649,9 @@ export interface InductionFeedbackRecord {
   answers: InductionAnswer[];
   comment: string | null;
   comment_label: string | null;
+  acknowledged_at: string | null;
+  signature_name: string | null;
+  signed_at: string | null;
 }
 
 export interface InductionResultFacts {
@@ -673,7 +684,7 @@ export interface InductionRecordDetail {
   assigned_at: string;
   completed_at: string | null;
   assessment: (Partial<InductionResultFacts> & { attempt_status: string; expires_at?: string }) | null;
-  feedback: { submitted_at: string; form_version: number; answers: InductionAnswer[]; comment: string | null; comment_label: string | null } | null;
+  feedback: { submitted_at: string; form_version: number; answers: InductionAnswer[]; comment: string | null; comment_label: string | null; acknowledged_at: string | null; signature_name: string | null; signed_at: string | null } | null;
 }
 
 export interface InductionExportRow {
@@ -691,6 +702,7 @@ export interface MyInduction {
   assignment_id?: string;
   status?: InductionAssignmentStatus;
   induction?: { id: string; name: string; description: string | null; department: string };
+  assessment_title?: string;
   batch_label?: string;
   assigned_at?: string;
   completed_at?: string | null;
@@ -720,6 +732,12 @@ export interface InductionFeedbackView {
   submitted: boolean;
   submitted_at: string | null;
   training_title: string;
+  induction_name: string;
+  /** The form's fixed wording, from the server. */
+  description: string;
+  acknowledgement: string;
+  signature_name: string | null;
+  signed_at: string | null;
   form_version: number | null;
   questions: { key: string; text: string; section: string; short_label: string; options: { value: number; label: string }[]; stars: boolean; low_label: string; high_label: string }[];
   comment_enabled: boolean;

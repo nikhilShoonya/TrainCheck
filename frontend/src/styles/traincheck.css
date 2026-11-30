@@ -734,3 +734,90 @@ td .badge.warning{margin-left:8px}
 .induction-form-section ol{margin:0;padding-left:20px;display:grid;gap:4px}
 .induction-form-editor{list-style:none;padding:0;margin:0 0 12px;display:grid;gap:10px}
 .induction-form-editor fieldset{margin:0}
+
+/* ---------- Training Completion (30 Nov 2026): assessment submission on the cards, and the employee page ---------- */
+/* Cards: one compact line under the completion bar; the card keeps its width and grows by about one line. */
+.training-card-assessment{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 12px;margin:8px 0 0;padding-top:8px;border-top:1px dashed var(--border);font-size:15px;line-height:1.35;color:var(--text)}
+.training-card-assessment strong{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}
+.training-card.completion-card .training-card-assessment+.completion-note{margin:8px 0 14px}
+
+/* Employee page: tighter panel, five balanced summary tiles, then search, bulk actions and the table. */
+.completion-panel{padding:20px}
+/* The table scrolls inside its container. Visually hidden button labels are absolutely positioned, so the container
+   is their containing block; otherwise they escape its clipping and widen the page. */
+.completion-panel .table-wrap{position:relative}
+.completion-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:0 0 16px}
+.completion-summary>div{display:flex;flex-direction:column;min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:#fff}
+.completion-summary dt{font-size:13px;font-weight:600;line-height:1.35;color:var(--secondary)}
+.completion-summary dd{margin:0}
+.completion-summary .value{margin:4px 0 2px;font-size:26px;font-weight:700;line-height:1.15;letter-spacing:-.5px;color:var(--text);font-variant-numeric:tabular-nums}
+.completion-summary .value small{display:inline;margin-left:1px;font-size:16px;font-weight:600;letter-spacing:0;color:var(--secondary)}
+.completion-summary .note{font-size:12px;line-height:1.4;color:var(--secondary)}
+.completion-summary .failed{border-left:3px solid #e8a9a3}
+.completion-summary .failed.has-failed{border-color:#f1d0cc;border-left-color:#b42318;background:#fffafa}
+.completion-summary .failed.has-failed .value{color:#b42318}
+.completion-panel>.filters,.completion-panel .filters{margin-bottom:10px}
+.completion-panel .filters+p.small{margin:0 0 4px}
+.completion-panel .completion-bulk-actions{margin:8px 0 6px;gap:8px;align-items:center}
+.completion-panel .completion-bulk-actions+p.small{margin:0 0 14px}
+.completion-header-actions{gap:8px}
+@media(max-width:1199px){
+  /* Two rows: the three completion counts, then the two assessment counts, each row filling the width. */
+  .completion-summary{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .completion-summary>div{grid-column:span 2}
+  .completion-summary>div:nth-child(n+4){grid-column:span 3}
+}
+@media(max-width:640px){
+  .completion-panel{padding:14px}
+  .completion-summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .completion-summary>div,.completion-summary>div:nth-child(n+4){grid-column:span 1;padding:10px 12px}
+  .completion-summary>div:first-child{grid-column:1 / -1}
+  .completion-summary .value{font-size:22px}
+  .completion-header-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
+  .completion-header-actions>.btn{width:100%;min-width:0}
+  .completion-panel .completion-bulk-actions>.btn{flex:1 1 auto}
+}
+@media(max-width:359px){
+  .completion-summary{grid-template-columns:minmax(0,1fr)}
+  .completion-header-actions{grid-template-columns:minmax(0,1fr)}
+}
+
+/* ---------- Induction-specific configuration and the Induction Feedback Form (30 Nov 2026) ----------
+   Induction only: Training's feedback dialog keeps its own rules above. */
+.induction-card-badges{gap:6px}
+.induction-readiness .btn.text{display:inline;min-height:0;padding:0;font:inherit;font-weight:700;text-decoration:underline}
+/* A selected induction has five tabs: on phones they wrap into an even grid instead of squeezing one row. */
+@media(max-width:640px){
+  .induction-tabs:not(.induction-subtabs){grid-auto-flow:row;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));align-items:stretch}
+  .induction-tabs:not(.induction-subtabs) .btn{height:100%}
+}
+
+.induction-feedback-form .induction-feedback-intro{margin:0 0 14px;font-size:13px;line-height:1.5;color:var(--secondary)}
+.induction-feedback-meta{display:grid;gap:2px;margin:0 0 18px;font-size:13px;color:var(--secondary)}
+.induction-feedback-meta strong{font-size:14px;font-weight:600;color:var(--text)}
+.induction-feedback-form .required-mark{color:#b42318;font-weight:700}
+.induction-feedback-form .feedback-questions legend>span:last-child{flex:1;min-width:0}
+.induction-acknowledgement{margin:20px 0 0}
+.induction-acknowledgement h3{margin:0 0 6px;font-size:16px;line-height:1.5;color:var(--text)}
+.induction-acknowledgement .checkline{align-items:flex-start;margin:8px 0 0}
+.induction-acknowledgement .checkline input{flex-shrink:0;width:18px;height:18px;margin:1px 0 0;accent-color:#087443}
+.induction-esign{display:grid;gap:6px;margin:14px 0 0;padding:14px 16px;border:1px solid var(--border);border-radius:10px;background:#fff}
+.induction-esign .field{margin:0 0 6px}
+.induction-esign .field input{width:100%}
+.induction-esign>small{font-size:12px;color:var(--secondary)}
+.induction-signature-label{font-size:12px;font-weight:600;color:var(--secondary)}
+/* The typed-name e-signature: the person's own words in a handwriting face, on a signature line. No web font is
+   loaded; the system's script face is used, then any cursive face. */
+.induction-signature{display:flex;align-items:flex-end;min-height:58px;padding:2px 4px 6px;border-bottom:1px solid #8a96a3;font-family:"Segoe Script","Brush Script MT","Lucida Handwriting","Apple Chancery","Snell Roundhand",cursive;font-size:28px;line-height:1.25;color:#1b2733;overflow-wrap:anywhere;word-break:break-word}
+.induction-signature.empty{font-size:20px;color:#9aa5b1}
+.induction-signature-cell{font-family:"Segoe Script","Brush Script MT","Lucida Handwriting","Apple Chancery",cursive;font-size:16px;white-space:nowrap}
+.induction-signed{display:grid;gap:4px;max-width:420px;margin:12px 0 0}
+.induction-signed p{margin:0 0 6px}
+.induction-feedback-form .induction-feedback-actions{flex-wrap:wrap;gap:10px;margin-top:18px;padding-top:14px;border-top:1px solid var(--border)}
+.induction-feedback-actions .btn{display:inline-flex;align-items:center;gap:6px;min-width:96px;justify-content:center}
+.induction-feedback-actions .btn svg{width:16px;height:16px}
+@media(max-width:480px){
+  .induction-feedback-actions .feedback-progress{flex:1 0 100%}
+  .induction-feedback-actions .btn{flex:1 1 0}
+  .induction-signature{font-size:24px}
+}

@@ -1,22 +1,19 @@
 /* Pure helpers for the Induction pages (no React), so unit tests can load them directly. */
 
-import type { InductionAssignmentStatus, InductionBatch } from "@/lib/types";
+import type { InductionAssignmentStatus, InductionBatch, InductionFormQuestion } from "@/lib/types";
 
 export const INDUCTION_HOME = "/lnd/induction";
 
-export type MainTab = "inductions" | "assessment" | "feedback";
-export type DetailTab = "batches" | "employees" | "records";
+/* The main page lists induction cards only. Each induction's own Assessment and Feedback Form are tabs inside it. */
+export type MainTab = "inductions";
+export type DetailTab = "batches" | "employees" | "assessment" | "feedback" | "records";
 export type RecordsTab = "assessment" | "feedback";
-
-export const MAIN_TABS: [MainTab, string][] = [
-  ["inductions", "Inductions"],
-  ["assessment", "Common Assessment"],
-  ["feedback", "Common Feedback Form"],
-];
 
 export const DETAIL_TABS: [DetailTab, string][] = [
   ["batches", "Batches"],
   ["employees", "Employees"],
+  ["assessment", "Assessment"],
+  ["feedback", "Feedback Form"],
   ["records", "Records"],
 ];
 
@@ -27,14 +24,12 @@ export const RECORD_TABS: [RecordsTab, string][] = [
 
 export const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-export const asMainTab = (value: string | null): MainTab => (value === "assessment" || value === "feedback" ? value : "inductions");
-export const asDetailTab = (value: string | null): DetailTab => (value === "employees" || value === "records" ? value : "batches");
+export const asDetailTab = (value: string | null): DetailTab => (value === "employees" || value === "assessment" || value === "feedback" || value === "records" ? value : "batches");
 export const asRecordsTab = (value: string | null): RecordsTab => (value === "feedback" ? "feedback" : "assessment");
 
-/** The main Induction page, on a tab and with its card search kept. */
-export function inductionHref(tab: MainTab | null, q?: string | null): string {
+/** The main Induction page, with its card search kept. */
+export function inductionHref(q?: string | null): string {
   const params = new URLSearchParams();
-  if (tab && tab !== "inductions") params.set("tab", tab);
   if (q?.trim()) params.set("q", q.trim());
   const query = params.toString();
   return query ? `${INDUCTION_HOME}?${query}` : INDUCTION_HOME;
@@ -47,6 +42,11 @@ export function inductionDetailHref(id: string, tab: DetailTab = "batches", extr
   for (const [key, value] of Object.entries(extra)) if (value) params.set(key, value);
   const query = params.toString();
   return `${INDUCTION_HOME}/${id}${query ? `?${query}` : ""}`;
+}
+
+/** Manage Questions for one induction's paper. */
+export function inductionQuestionsHref(id: string): string {
+  return `${INDUCTION_HOME}/${encodeURIComponent(id)}/questions`;
 }
 
 export const STATUS_TONE: Record<InductionAssignmentStatus | "NOT_ASSIGNED", string> = {
@@ -185,4 +185,70 @@ export function minutes(seconds: number | null | undefined): string {
 
 export function percentShown(value: number | null | undefined): string {
   return value === null || value === undefined ? "—" : `${value}%`;
+}
+
+/* ---------- The Induction Feedback Form (30 Nov 2026; induction only) ---------- */
+
+export const MAX_SIGNATURE = 120;
+export const FORM_DESCRIPTION = "When you submit this form, it will not automatically collect your details like name and email address unless you provide it yourself.";
+export const ACKNOWLEDGEMENT = "I confirm that this feedback reflects my induction experience.";
+
+export interface InductionFormQuestionView {
+  key: string;
+  text: string;
+  section: string;
+  options: { value: number; label: string }[];
+  stars: boolean;
+  low_label: string;
+  high_label: string;
+}
+
+export interface InductionFormView {
+  induction_name: string;
+  questions: InductionFormQuestionView[];
+  comment_enabled: boolean;
+  comment_label: string | null;
+  /** The server's wording; the same text is used when absent (the L&D preview). */
+  description?: string;
+  acknowledgement?: string;
+}
+
+// The server's scale (shared with Training), so the preview reads exactly as employees and stored answers do.
+const SCALE = [
+  [1, "Very Poor"],
+  [2, "Poor"],
+  [3, "Neutral"],
+  [4, "Good"],
+  [5, "Excellent"],
+] as const;
+
+/** The shape the employee receives, built locally for L&D's preview of a configured form. */
+export function previewQuestions(questions: InductionFormQuestion[]): InductionFormQuestionView[] {
+  return questions.map((q) => {
+    const stars = q.control === "STARS";
+    const options = stars ? [1, 2, 3, 4, 5].map((n) => ({ value: n, label: `${n} star${n === 1 ? "" : "s"}` })) : SCALE.map(([value, label]) => ({ value, label }));
+    return { key: q.key, text: q.text, section: q.section, options, stars, low_label: options[0].label, high_label: options[4].label };
+  });
+}
+
+/** The full name typed for the e-signature, with surrounding and repeated spaces removed. */
+export function cleanName(value: string): string {
+  return value.split(/\s+/).filter(Boolean).join(" ");
+}
+
+/** A typed name: letters of any script (with their combining marks) and single spaces, apostrophes, hyphens or
+    full stops, as "Aarav Sharma", "Anne-Marie O'Neil" or "J. R. Rao". The server applies the same rule. */
+export function isTypedName(value: string): boolean {
+  const name = cleanName(value);
+  if (name.length < 2 || name.length > MAX_SIGNATURE) return false;
+  return /^\p{L}\p{M}*(?:(?:\. |[ '.-])?\p{L}\p{M}*)*\.?$/u.test(name) && (name.match(/\p{L}/gu)?.length ?? 0) >= 2;
+}
+
+/** What still blocks submission, in the order the form is filled, or null when it can be sent. */
+export function missingStep(state: { questions: number; rated: number; acknowledged: boolean; signing: boolean; name: string }): string | null {
+  if (state.rated < state.questions) return `Please rate all ${state.questions} questions.`;
+  if (!state.acknowledged) return "Confirm that this feedback reflects your induction experience.";
+  if (!state.signing || !cleanName(state.name)) return "Select E-sign and type your full name to sign the form.";
+  if (!isTypedName(state.name)) return `Type your full name using letters only (2–${MAX_SIGNATURE} characters).`;
+  return null;
 }

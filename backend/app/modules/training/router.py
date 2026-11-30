@@ -207,7 +207,7 @@ class TrainingData:
             return
         for e in db.scalars(
             select(Enrolment)
-            .options(joinedload(Enrolment.completion), joinedload(Enrolment.employee), selectinload(Enrolment.obligations))
+            .options(joinedload(Enrolment.completion), joinedload(Enrolment.employee), selectinload(Enrolment.obligations).selectinload(AssessmentObligation.attempts))
             .where(Enrolment.training_id.in_(ids), Enrolment.enrolment_status != EnrolmentStatus.CANCELLED)
         ):
             self.enrolments[e.training_id].append(e)
@@ -234,6 +234,7 @@ def training_view(db: Session, t: Training, detail: bool = False, data_for: Trai
     readiness = service.readiness_from(t, post, pool if post else None)
     pending = [e for e in enrolments if e.completion and service.current_post_obligation(e) is None]
     unavailable = loaded.unavailable[t.id]
+    assessed = service.assessment_counts(enrolments)
     data = {
         "id": str(t.id),
         "training_code": t.training_code,
@@ -257,6 +258,9 @@ def training_view(db: Session, t: Training, detail: bool = False, data_for: Trai
         "refresher_url": t.refresher_url,
         "assigned_count": len(enrolments),
         "completed_count": sum(1 for e in enrolments if e.completion),
+        # Assigned employees who submitted the assessment (passed or failed), and those whose latest result is a fail.
+        "assessment_submitted_count": assessed["submitted"],
+        "assessment_failed_count": assessed["failed"],
         "config": config_view(post, loaded.calendar),
         "timezone": loaded.calendar.timezone,
         "eligible_questions": pool["eligible"],
@@ -662,6 +666,9 @@ def enrolment_view(e: Enrolment, now: datetime, issues: IssueFinder | None = Non
         "assessment_state": "Awaiting completion" if e.completion is None and current is None else assessment_state(current, now, bool(issue and issue["code"] == "UNAVAILABLE")),
         "assessment_issue": issue,
         "outcome": current.outcome if current else None,
+        # The latest graded post-test result across every cycle (None: never submitted). Drives the page's
+        # Assessment submitted / failed counts, the same rule as the training's card.
+        "latest_result": service.latest_post_result(e),
         "retraining_flag": current.retraining_flag if current else "NOT_REQUIRED",
         "obligation_id": str(current.id) if current else None,
         # Attempts in the current cycle; each approved re-training opens a new cycle with fresh attempts.

@@ -2,7 +2,7 @@
    Back to Trainings. Run: npm run test:unit */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { attemptsLabel, completionCounts, filterEmployees, filterTrainings, isTrainingId, retryNote, rowCounts, shortDescription, trainingCompletionHref, trainingsHref } from "@/features/admin/completionView";
+import { assessmentCounts, attemptsLabel, completionCounts, filterEmployees, filterTrainings, isTrainingId, retryNote, rowAssessmentCounts, rowCounts, shortDescription, submittedLabel, trainingCompletionHref, trainingsHref } from "@/features/admin/completionView";
 
 const ID = "3f2b8c1e-9a4d-4e6f-8b1a-2c3d4e5f6a7b";
 
@@ -17,6 +17,21 @@ test("the per-training counts follow the rows on screen", () => {
   const rows = [{ completed_at: "2026-11-15T00:00:00Z" }, { completed_at: null }, { completed_at: null }];
   assert.deepEqual(rowCounts(rows), { assigned: 3, recorded: 1, awaiting: 2 });
   assert.deepEqual(rowCounts([]), { assigned: 0, recorded: 0, awaiting: 0 });
+});
+
+test("assessment submission is counted per employee, separately from completion", () => {
+  assert.deepEqual(assessmentCounts({ assigned_count: 10, assessment_submitted_count: 4, assessment_failed_count: 1 }), { assigned: 10, submitted: 4, failed: 1 });
+  // An older response without the fields, and a training with nobody assigned: zeros, never NaN.
+  assert.deepEqual(assessmentCounts({ assigned_count: 0 }), { assigned: 0, submitted: 0, failed: 0 });
+  assert.equal(submittedLabel({ submitted: 0, assigned: 0 }), "0/0");
+  assert.equal(submittedLabel({ submitted: 4, assigned: 10 }), "4/10");
+});
+
+test("the page's assessment counts use each row's latest result", () => {
+  // Passed after an earlier fail, failed, never submitted (pending or waived), never submitted.
+  const rows = [{ latest_result: "PASSED" }, { latest_result: "NOT_PASSED" }, { latest_result: null }, { latest_result: null }];
+  assert.deepEqual(rowAssessmentCounts(rows), { assigned: 4, submitted: 2, failed: 1 });
+  assert.deepEqual(rowAssessmentCounts([]), { assigned: 0, submitted: 0, failed: 0 });
 });
 
 test("training search matches the name, ignoring case and surrounding spaces", () => {

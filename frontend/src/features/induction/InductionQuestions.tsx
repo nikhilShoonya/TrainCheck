@@ -1,11 +1,12 @@
 "use client";
 
-/* Manage Questions: the one common induction question paper, in the order every employee receives it. Reached from
-   the main Induction page's Common Assessment tab. Separate from the Training Question Bank. */
+/* Manage Questions: one induction's own question paper, in the order every employee of that induction receives it.
+   Reached from the induction's Assessment tab. Separate from the Training Question Bank and from other inductions. */
 
+import { useParams } from "next/navigation";
 import { useState } from "react";
 import { Icon } from "@/components/icons";
-import { Btn, DataTable, Field, FormError, Loaded, Metrics, PageTitle, SelectField, TextField, useToast } from "@/components/ui";
+import { Btn, DataTable, ErrorPanel, Field, FormError, Loaded, Metrics, PageTitle, SelectField, TextField, useToast } from "@/components/ui";
 import { Modal } from "@/components/ui/dialog";
 import { DialogForm } from "@/features/admin/pages";
 import { templatePath } from "@/features/admin/importView";
@@ -17,8 +18,18 @@ import { ReadinessBadge } from "./InductionHome";
 const TYPE_LABEL: Record<string, string> = { MCQ_SINGLE: "Single choice", MCQ_MULTIPLE: "Multiple choice", TRUE_FALSE: "True / False", SCENARIO: "Scenario" };
 const ROW_STATUS: Record<string, [string, string]> = { VALID: ["Ready", "success"], INVALID: ["Needs correcting", "danger"], DUPLICATE: ["Already in paper", "info"], CONFLICT: ["Conflict", "warning"] };
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function InductionQuestions() {
-  const state = useApi<{ questions: InductionQuestion[]; readiness: InductionReadiness }>("/admin/induction/questions");
+  const { inductionId } = useParams<{ inductionId: string }>();
+  if (!UUID.test(inductionId ?? "")) return <ErrorPanel error={new ApiError(404, "NOT_FOUND", "This induction does not exist.")} />;
+  return <Paper id={inductionId} />;
+}
+
+function Paper({ id }: { id: string }) {
+  const base = `/admin/inductions/${id}/questions`;
+  const state = useApi<{ induction: { id: string; name: string }; questions: InductionQuestion[]; readiness: InductionReadiness }>(base);
+  const name = state.data?.induction.name;
   const toast = useToast();
   const [editing, setEditing] = useState<InductionQuestion | "new" | null>(null);
   const [importing, setImporting] = useState(false);
@@ -39,8 +50,8 @@ export function InductionQuestions() {
     <>
       <PageTitle
         eyebrow="L&D ADMIN · INDUCTION"
-        title="Induction Questions"
-        description="The one common question paper. Every assigned employee receives every active question, in this order, whichever induction or batch they belong to."
+        title={name ? `${name} · Questions` : "Induction Questions"}
+        description={`${name ?? "This induction"}'s own question paper. Every employee assigned to it receives every active question, in this order, whichever of its batches they belong to. Other inductions are not affected.`}
         action={
           <div className="row wrap">
             <Btn onClick={() => setImporting(true)}>
@@ -59,7 +70,7 @@ export function InductionQuestions() {
             <>
               <Metrics
                 items={[
-                  ["Active questions", active.length, "In every employee's paper"],
+                  ["Active questions", active.length, "In this induction's paper"],
                   ["Total marks", active.reduce((sum, q) => sum + q.marks, 0), "Score is marks earned ÷ total"],
                   ["Readiness", <ReadinessBadge key="r" ready={readiness.assessment.ready} />, readiness.assessment.ready ? "Employees can start" : readiness.assessment.problems[0] ?? ""],
                 ]}
@@ -85,10 +96,10 @@ export function InductionQuestions() {
                     {q.status === "ACTIVE" ? "Active" : "Inactive"}
                   </span>,
                   <div className="row wrap" key="a">
-                    <Btn kind="text" aria-label={`Move question ${i + 1} up`} disabled={i === 0 || busy !== null} onClick={() => void act(q.id, () => api.post(`/admin/induction/questions/${q.id}/move`, { direction: "up" }))}>
+                    <Btn kind="text" aria-label={`Move question ${i + 1} up`} disabled={i === 0 || busy !== null} onClick={() => void act(q.id, () => api.post(`${base}/${q.id}/move`, { direction: "up" }))}>
                       Up
                     </Btn>
-                    <Btn kind="text" aria-label={`Move question ${i + 1} down`} disabled={i === questions.length - 1 || busy !== null} onClick={() => void act(q.id, () => api.post(`/admin/induction/questions/${q.id}/move`, { direction: "down" }))}>
+                    <Btn kind="text" aria-label={`Move question ${i + 1} down`} disabled={i === questions.length - 1 || busy !== null} onClick={() => void act(q.id, () => api.post(`${base}/${q.id}/move`, { direction: "down" }))}>
                       Down
                     </Btn>
                     <Btn kind="text" onClick={() => setEditing(q)}>
@@ -102,14 +113,14 @@ export function InductionQuestions() {
           );
         }}
       </Loaded>
-      {editing ? <QuestionForm question={editing === "new" ? null : editing} onClose={() => setEditing(null)} onSaved={() => void state.reload()} /> : null}
-      {importing ? <ImportQuestions onClose={() => setImporting(false)} onImported={() => void state.reload()} /> : null}
+      {editing ? <QuestionForm base={base} question={editing === "new" ? null : editing} onClose={() => setEditing(null)} onSaved={() => void state.reload()} /> : null}
+      {importing ? <ImportQuestions base={base} onClose={() => setImporting(false)} onImported={() => void state.reload()} /> : null}
     </>
   );
 }
 
-/** The Question Bank form's fields that apply to a common paper (no training links, department or difficulty). */
-function QuestionForm({ question, onClose, onSaved }: { question: InductionQuestion | null; onClose: () => void; onSaved: () => void }) {
+/** The Question Bank form's fields that apply to an induction paper (no training links, department or difficulty). */
+function QuestionForm({ base, question, onClose, onSaved }: { base: string; question: InductionQuestion | null; onClose: () => void; onSaved: () => void }) {
   const toast = useToast();
   const [type, setType] = useState(question?.question_type ?? "MCQ_SINGLE");
   const optionsDefault = type === "TRUE_FALSE" ? "True\nFalse" : (question?.options.map((o) => o.text).join("\n") ?? "");
@@ -132,8 +143,8 @@ function QuestionForm({ question, onClose, onSaved }: { question: InductionQuest
           status: form.get("status"),
           ...(question ? { expected_version: question.version } : {}),
         };
-        if (question) await api.patch(`/admin/induction/questions/${question.id}`, body);
-        else await api.post("/admin/induction/questions", body);
+        if (question) await api.patch(`${base}/${question.id}`, body);
+        else await api.post(base, body);
         toast("Induction question saved. Started attempts are unchanged.");
         onSaved();
       }}
@@ -160,7 +171,7 @@ function QuestionForm({ question, onClose, onSaved }: { question: InductionQuest
 }
 
 /** The Import Centre's seven-field question format (CSV, Excel or PDF): validate, check the preview, then import. */
-function ImportQuestions({ onClose, onImported }: { onClose: () => void; onImported: () => void }) {
+function ImportQuestions({ base, onClose, onImported }: { base: string; onClose: () => void; onImported: () => void }) {
   const toast = useToast();
   const [file, setFile] = useState<File | null>(null);
   const [checked, setChecked] = useState<File | null>(null);
@@ -178,12 +189,12 @@ function ImportQuestions({ onClose, onImported }: { onClose: () => void; onImpor
     setError("");
     try {
       if (kind === "validate") {
-        setPreview(await api.upload<InductionQuestionPreview>("/admin/induction/questions/import/preview", form()));
+        setPreview(await api.upload<InductionQuestionPreview>(`${base}/import/preview`, form()));
         setChecked(file);
       } else {
-        const result = await api.upload<InductionQuestionPreview>("/admin/induction/questions/import", form());
+        const result = await api.upload<InductionQuestionPreview>(`${base}/import`, form());
         setDone(result);
-        toast(`${result.created ?? 0} question${result.created === 1 ? "" : "s"} added to the induction paper.`);
+        toast(`${result.created ?? 0} question${result.created === 1 ? "" : "s"} added to this induction's paper.`);
         onImported();
       }
     } catch (e) {
@@ -196,7 +207,7 @@ function ImportQuestions({ onClose, onImported }: { onClose: () => void; onImpor
   const shown = done ?? preview;
   return (
     <Modal title="Import induction questions" onClose={onClose} wide>
-      <p className="small">Use the existing question template: question, option_a, option_b, option_c, option_d, correct (A–D) and topic. Each row becomes a Single choice question worth 1 mark, added at the end of the paper. Rows already in the paper are skipped.</p>
+      <p className="small">Use the existing question template: question, option_a, option_b, option_c, option_d, correct (A–D, or the exact text of the correct option) and topic. Each row becomes a Single choice question worth 1 mark, added at the end of the paper. Rows already in the paper are skipped.</p>
       <div className="row wrap">
         {(["csv", "xlsx", "pdf"] as const).map((f) => (
           <Btn key={f} tone="data" onClick={() => downloadFile(templatePath("QUESTIONS", f), `traincheck-questions-template.${f}`).catch((e: ApiError) => toast(e.message))}>

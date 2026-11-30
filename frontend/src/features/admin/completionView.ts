@@ -20,6 +20,8 @@ export interface EnrolmentRow {
   assessment_state: string;
   assessment_issue: { code: string; message: string; action: string | null } | null;
   outcome: string | null;
+  /** The latest graded post-test result across every training cycle; null if the employee never submitted one. */
+  latest_result: "PASSED" | "NOT_PASSED" | null;
   retraining_flag: string;
   obligation_id: string | null;
   attempts_used: number;
@@ -63,11 +65,31 @@ export interface CompletionTraining {
   completed_count: number;
   pending_scheduling_count: number;
   unavailable_count: number;
+  /** Assigned employees who submitted the assessment (passed or failed), counted once each. */
+  assessment_submitted_count?: number;
+  /** Assigned employees whose latest graded result is a fail. */
+  assessment_failed_count?: number;
 }
 
 /** Training completion (attendance recorded as complete) per training. Says nothing about assessments. */
 export function completionCounts(t: Pick<CompletionTraining, "assigned_count" | "completed_count">) {
   return { assigned: t.assigned_count, recorded: t.completed_count, awaiting: Math.max(0, t.assigned_count - t.completed_count) };
+}
+
+/** Assessment submission per training, kept separate from training completion. Counted per employee by the server,
+    from each one's latest graded result; missing fields read as 0. */
+export function assessmentCounts(t: Pick<CompletionTraining, "assigned_count" | "assessment_submitted_count" | "assessment_failed_count">) {
+  return { assigned: t.assigned_count, submitted: t.assessment_submitted_count ?? 0, failed: t.assessment_failed_count ?? 0 };
+}
+
+/** The same assessment counts for a training's rows: every assigned row, never only the searched or paged ones. */
+export function rowAssessmentCounts(rows: Pick<EnrolmentRow, "latest_result">[]) {
+  return { assigned: rows.length, submitted: rows.filter((r) => r.latest_result).length, failed: rows.filter((r) => r.latest_result === "NOT_PASSED").length };
+}
+
+/** "X/Y" for assessment submitted, safe for a training without assigned employees ("0/0"). */
+export function submittedLabel(c: { submitted: number; assigned: number }): string {
+  return `${c.submitted}/${c.assigned}`;
 }
 
 /** The same three counts for the rows on screen, so they follow every update without another request. */
