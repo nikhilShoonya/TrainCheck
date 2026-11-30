@@ -564,6 +564,16 @@ export interface InductionMember {
   result_status: "PASSED" | "NOT_PASSED" | null;
 }
 
+/** DELETE /admin/inductions/{id}/batches/{batch}/members/{employee}. What happened to the employee's induction. */
+export interface InductionMemberRemoval {
+  removed: true;
+  /** MEMBERSHIP_REMOVED: only the batch place. ASSIGNMENT_CANCELLED: the unstarted assignment too.
+      RECORDS_KEPT: the batch place only; the submitted assessment and feedback stay in Records. */
+  outcome: "MEMBERSHIP_REMOVED" | "ASSIGNMENT_CANCELLED" | "RECORDS_KEPT";
+  batch: InductionBatch;
+  employee: { id: string; employee_code: string; full_name: string };
+}
+
 export interface InductionEligible {
   employee_id: string;
   employee_code: string;

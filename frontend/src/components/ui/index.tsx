@@ -86,9 +86,9 @@ export function Badge({ status }: { status: string }) {
   return <span className={`badge ${tone}`}>{label}</span>;
 }
 
-export function PageTitle({ eyebrow, title, description, action }: { eyebrow: string; title: ReactNode; description: ReactNode; action?: ReactNode }) {
+export function PageTitle({ eyebrow, title, description, action, className }: { eyebrow: string; title: ReactNode; description: ReactNode; action?: ReactNode; className?: string }) {
   return (
-    <div className="page-heading">
+    <div className={className ? `page-heading ${className}` : "page-heading"}>
       <div>
         <div className="eyebrow">{eyebrow}</div>
         <h1 tabIndex={-1}>{title}</h1>

@@ -679,7 +679,47 @@ td .badge.warning{margin-left:8px}
 .induction-tabs .btn{min-height:36px}
 .induction-subtabs{padding-bottom:12px;border-bottom:1px solid #e6eaed}
 .induction-subtabs .btn{font-size:13px}
-.induction-actions{gap:8px}
+
+/* Induction detail heading (30 Nov 2026). Wide: title left, the four actions in one row on the right. Narrower: the
+   actions move below the title as a balanced two-column grid, then one column on small phones. Labels never clip and
+   the page never scrolls sideways. Assign Employees keeps its primary (green) button. */
+.page-heading.induction-heading{display:flex;flex-direction:row;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:16px 24px}
+.induction-heading>div:first-child{flex:1 1 360px;min-width:0}
+.induction-heading h1{overflow-wrap:anywhere}
+.induction-actions{display:flex;flex:0 0 auto;flex-wrap:nowrap;align-items:stretch;gap:8px;max-width:100%}
+.induction-actions .btn{min-height:40px;padding:8px 14px;white-space:nowrap}
+@media(max-width:1199px){
+  .page-heading.induction-heading{flex-direction:column;align-items:stretch;flex-wrap:nowrap}
+  .induction-heading>div:first-child{flex:0 0 auto}
+  .induction-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;max-width:560px}
+  .induction-actions .btn{width:100%;min-width:0}
+}
+@media(max-width:480px){
+  .induction-actions{grid-auto-rows:1fr}
+  .induction-actions .btn{font-size:13px;padding:8px 10px;gap:6px;white-space:normal;line-height:1.25}
+}
+@media(max-width:359px){
+  .induction-actions{grid-template-columns:minmax(0,1fr);max-width:none}
+}
+
+/* Tabs: on phones the three tabs (and the two record tabs) share the row equally, wrapping their own label. */
+@media(max-width:640px){
+  .induction-tabs{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
+  .induction-tabs .btn{min-width:0;padding:8px 10px;white-space:normal;text-align:center;line-height:1.25}
+}
+
+/* Employees tab filters: three columns on desktop, search on its own row on tablets, stacked on phones. */
+.filters.induction-member-filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:end}
+.induction-member-filters>.field{min-width:0}
+.induction-member-filters select,.induction-member-filters input{width:100%;min-width:0;height:40px;text-overflow:ellipsis}
+@media(max-width:1000px){
+  .filters.induction-member-filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .induction-member-filters>.field:first-child{grid-column:1 / -1}
+}
+@media(max-width:640px){
+  .filters.induction-member-filters{grid-template-columns:minmax(0,1fr)}
+}
+.induction-remove{white-space:nowrap}
 .induction-records{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0}
 .induction-records>*{min-width:0}
 .induction-records .filters{margin-bottom:0}

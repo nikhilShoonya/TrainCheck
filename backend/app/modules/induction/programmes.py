@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.audit import record_audit
 from app.core.clock import utcnow
-from app.core.enums import EmploymentStatus, InductionAssignmentStatus, InductionStatus
+from app.core.enums import AttemptStatus, EmploymentStatus, InductionAssignmentStatus, InductionStatus
 from app.core.errors import ApiError, conflict, not_found, validation
 from app.core.responses import iso
 from app.models import (
@@ -28,6 +28,7 @@ from app.models import (
     InductionProgramme,
     Trainer,
 )
+from app.modules.induction import engine
 from app.modules.induction.common import STATUS_LABEL, batch_label, batch_view
 from app.modules.organisation.people import is_learner
 
@@ -384,6 +385,55 @@ def add_members(db: Session, induction: InductionProgramme, batch: InductionBatc
             raise RuntimeError("add_members() was given an employee outside the induction's department.")
         db.add(InductionBatchMember(induction_id=induction.id, batch_id=batch.id, employee_id=employee.id, added_by=actor_id))
     db.flush()
+
+
+# ---------- Removing an employee from a batch ----------
+
+def remove_member(db: Session, induction: InductionProgramme, batch: InductionBatch, employee_id: uuid.UUID, actor_id: uuid.UUID, now=None) -> dict:
+    """Takes the employee out of this batch. Their employee account and every induction record are kept:
+
+    - Not assigned here (only a batch place, or assigned under another induction): the batch place is removed.
+    - Assigned here, assessment not started: the batch place and the pending assignment are removed, so they are no
+      longer asked to take the assessment. Nothing had been recorded on it.
+    - Assessment running: refused, nothing changes. Try again when it is finished.
+    - Assessment submitted (feedback pending or completed): the batch place is removed; the assignment, attempt and
+      feedback stay, so Records keep showing them.
+
+    The caller holds the induction lock (as for assign()) and commits. The assignment row is locked too: starting an
+    attempt locks it first, so a start and a removal never interleave."""
+    require_active(induction)
+    member = db.scalar(
+        select(InductionBatchMember).where(InductionBatchMember.induction_id == induction.id, InductionBatchMember.batch_id == batch.id, InductionBatchMember.employee_id == employee_id).with_for_update()
+    )
+    if member is None:
+        raise not_found("This employee is no longer in this batch. Reload the list; nothing was removed.")
+    employee = db.get(Employee, employee_id)
+    engine.finalise_expired(db, employee_id, now or utcnow())  # A deadline that already passed counts as submitted.
+    assignment = db.scalar(select(InductionAssignment).where(InductionAssignment.employee_id == employee_id).with_for_update().execution_options(populate_existing=True))
+    own = assignment if assignment is not None and assignment.induction_id == induction.id else None
+    outcome = "MEMBERSHIP_REMOVED"
+    attempt = db.scalar(select(InductionAttempt).where(InductionAttempt.assignment_id == own.id)) if own is not None else None
+    if own is not None:
+        if own.status == InductionAssignmentStatus.IN_PROGRESS or (attempt is not None and attempt.status == AttemptStatus.IN_PROGRESS):
+            raise conflict("ATTEMPT_IN_PROGRESS", f"{employee.full_name} is taking the induction assessment right now. Nothing was removed. Try again when it is finished.")
+        if attempt is None and own.status == InductionAssignmentStatus.ASSIGNED:
+            db.delete(own)
+            outcome = "ASSIGNMENT_CANCELLED"
+        else:
+            outcome = "RECORDS_KEPT"
+    before = {
+        "induction_id": str(induction.id),
+        "batch_id": str(batch.id),
+        "batch_label": batch_label(batch),
+        "employee_id": str(employee_id),
+        "employee_code": employee.employee_code,
+        "employee_name": employee.full_name,
+        "assignment_status": own.status if own is not None else None,
+    }
+    db.delete(member)
+    db.flush()
+    record_audit(db, actor_id, "INDUCTION_MEMBER_REMOVED", "induction_batch", batch.id, before=before, after={"outcome": outcome})
+    return {"removed": True, "outcome": outcome, "batch": batch_view(batch), "employee": {"id": str(employee_id), "employee_code": employee.employee_code, "full_name": employee.full_name}}
 
 
 def get_assignment(db: Session, induction: InductionProgramme, assignment_id: uuid.UUID) -> InductionAssignment:

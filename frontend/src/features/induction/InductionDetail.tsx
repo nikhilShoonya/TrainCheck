@@ -5,9 +5,9 @@
    this induction by the server. */
 
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Icon } from "@/components/icons";
-import { Badge, Btn, DataTable, Empty, ErrorPanel, Loaded, Loading, PageTitle, SelectField, TextField, useToast } from "@/components/ui";
+import { Badge, Btn, DataTable, Empty, ErrorPanel, fieldErrors, FormError, Loaded, Loading, PageTitle, SelectField, TextField, useToast } from "@/components/ui";
 import { Modal } from "@/components/ui/dialog";
 import { allShownSelected, filterPeople, toggleOne, toggleShown } from "@/features/admin/assignView";
 import { AddEmployeeDialog, DialogForm } from "@/features/admin/pages";
@@ -25,6 +25,7 @@ import type {
   InductionExportRow,
   InductionFeedbackRecord,
   InductionMember,
+  InductionMemberRemoval,
   InductionPage,
   InductionRecordDetail,
   OrgUnit,
@@ -104,6 +105,7 @@ function Detail({ id }: { id: string }) {
   return (
     <>
       <PageTitle
+        className="induction-heading"
         eyebrow="L&D ADMIN · INDUCTION"
         title={
           <>
@@ -112,7 +114,7 @@ function Detail({ id }: { id: string }) {
         }
         description={`Manage batches, employee assignments and records for ${i.name}. For the ${i.department.name} department${i.trainer ? ` · Trainer: ${i.trainer.name}` : ""}.`}
         action={
-          <div className="row wrap induction-actions">
+          <div className="induction-actions">
             <Btn onClick={() => setDialog("edit")}>Edit details</Btn>
             <Btn disabled={archived} onClick={() => setDialog("batch")}>
               <Icon name="plus" /> Create Batch
@@ -147,7 +149,7 @@ function Detail({ id }: { id: string }) {
           archived={archived}
         />
       ) : tab === "employees" ? (
-        <EmployeesTab id={id} batches={batches.data ?? []} initialBatch={params.get("batch") ?? ""} />
+        <EmployeesTab id={id} batches={batches.data ?? []} initialBatch={params.get("batch") ?? ""} archived={archived} onChanged={refresh} />
       ) : (
         <RecordsTab induction={i} batches={batches.data ?? []} />
       )}
@@ -400,14 +402,15 @@ function AssignOutcome({ result, onClose }: { result: InductionAssignResult; onC
 
 /* ---------- Employees ---------- */
 
-function EmployeesTab({ id, batches, initialBatch }: { id: string; batches: InductionBatchRow[]; initialBatch: string }) {
+function EmployeesTab({ id, batches, initialBatch, archived, onChanged }: { id: string; batches: InductionBatchRow[]; initialBatch: string; archived: boolean; onChanged: () => void }) {
   const members = useApi<InductionMember[]>(`/admin/inductions/${id}/members`);
   const [search, setSearch] = useState("");
   const [batch, setBatch] = useState(initialBatch);
   const [status, setStatus] = useState("");
+  const [removing, setRemoving] = useState<InductionMember | null>(null);
   return (
     <>
-      <form className="filters" role="search" aria-label="Employees" onSubmit={(e) => e.preventDefault()}>
+      <form className="filters induction-member-filters" role="search" aria-label="Employees" onSubmit={(e) => e.preventDefault()}>
         <TextField label="Search" type="search" placeholder="Employee name or ID" value={search} onChange={(e) => setSearch(e.target.value)} />
         <SelectField label="Batch" value={batch} onChange={(e) => setBatch(e.target.value)} placeholder="All batches" options={batches.map((b) => ({ value: b.id, label: b.label }))} />
         <SelectField label="Status" value={status} onChange={(e) => setStatus(e.target.value)} placeholder="All statuses" options={[{ value: "NOT_ASSIGNED", label: "Not assigned" }, ...STATUS_FILTERS]} />
@@ -424,7 +427,7 @@ function EmployeesTab({ id, batches, initialBatch }: { id: string; batches: Indu
               <DataTable
                 emptyTitle={all.length ? "No employee matches these filters." : "No employees in this induction yet."}
                 emptyHint={all.length ? "Clear a filter to see more." : "Use Add Employee for new joiners, or Assign Employees to choose existing employees."}
-                headers={["Employee", "Department", "Batch", "Status", "Result", "Added on"]}
+                headers={["Employee", "Department", "Batch", "Status", "Result", "Added on", "Actions"]}
                 rows={shown.map((m) => [
                   <div key="e" data-sort={m.full_name}>
                     <strong>{m.full_name}</strong>
@@ -442,13 +445,93 @@ function EmployeesTab({ id, batches, initialBatch }: { id: string; batches: Indu
                   ),
                   m.result_status ? <Badge key="r" status={m.result_status} /> : "—",
                   day(m.added_at),
+                  <Btn key="x" tone="danger" className="induction-remove" disabled={archived} title={archived ? "Reactivate this induction in Edit details to remove employees." : undefined} onClick={() => setRemoving(m)}>
+                    Remove<span className="sr-only"> {m.full_name} from {m.batch.label}</span>
+                  </Btn>,
                 ])}
               />
             </>
           );
         }}
       </Loaded>
+      {removing ? (
+        <RemoveMemberDialog
+          inductionId={id}
+          member={removing}
+          onClose={() => setRemoving(null)}
+          onRemoved={() => {
+            setRemoving(null);
+            void members.reload();
+            onChanged(); // Batch member counts and the induction's totals.
+          }}
+        />
+      ) : null}
     </>
+  );
+}
+
+const REMOVED_MESSAGE: Record<InductionMemberRemoval["outcome"], string> = {
+  MEMBERSHIP_REMOVED: "Their employee account is unchanged.",
+  ASSIGNMENT_CANCELLED: "Their unstarted induction assessment was cancelled; their employee account is unchanged.",
+  RECORDS_KEPT: "Their assessment and feedback records are kept in Records.",
+};
+
+/** What removing this member does, from the status shown in the list. The server decides again on submit. */
+function removalEffect(m: InductionMember): { text: string; warn?: boolean } {
+  if (m.elsewhere) return { text: `Their induction under ${m.elsewhere.induction_name} · ${m.elsewhere.batch_label} is not affected.` };
+  switch (m.status) {
+    case "NOT_ASSIGNED":
+      return { text: "They have not been assigned the induction assessment, so nothing else changes." };
+    case "ASSIGNED":
+      return { text: "They have not started the induction assessment, so that assignment is cancelled too and they will no longer be asked to take it. You can assign them again later." };
+    case "IN_PROGRESS":
+      return { text: "They are taking the induction assessment right now. Removal is refused until it is finished, and nothing is changed.", warn: true };
+    default:
+      return { text: "Their submitted assessment, result and feedback are kept and stay in Records. Only their place in this batch is removed." };
+  }
+}
+
+function RemoveMemberDialog({ inductionId, member, onClose, onRemoved }: { inductionId: string; member: InductionMember; onClose: () => void; onRemoved: () => void }) {
+  const toast = useToast();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const sending = useRef(false); // Blocks a second submit before the disabled state renders.
+  const effect = removalEffect(member);
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const done = await api.del<InductionMemberRemoval>(`/admin/inductions/${inductionId}/batches/${member.batch.id}/members/${member.employee_id}`);
+      toast(`${done.employee.full_name} removed from ${done.batch.label}. ${REMOVED_MESSAGE[done.outcome]}`);
+      onRemoved();
+    } catch (e) {
+      setError(fieldErrors(e));
+      setBusy(false);
+      sending.current = false;
+    }
+  };
+  return (
+    <Modal title="Remove employee from batch" onClose={() => (busy ? undefined : onClose())}>
+      <form onSubmit={(e) => void submit(e)} aria-busy={busy}>
+        <p>
+          Remove <strong>{member.full_name}</strong> ({member.employee_code}) from <strong>{member.batch.label}</strong>?
+        </p>
+        <div className={`notice left${effect.warn ? " danger" : ""}`}>{effect.text}</div>
+        <p className="small">Their employee account, sign-in and other records are not changed. The removal is recorded in the audit log.</p>
+        <FormError message={error} />
+        <div className="dialog-actions">
+          <Btn disabled={busy} onClick={onClose}>
+            Cancel
+          </Btn>
+          <button className="btn primary tone-danger" type="submit" disabled={busy}>
+            {busy ? "Removing…" : "Remove from batch"}
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

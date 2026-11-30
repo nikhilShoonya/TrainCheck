@@ -187,6 +187,16 @@ def list_members(induction_id: uuid.UUID, _: CurrentUser = Depends(require_admin
     return ok(programmes.list_members(db, _induction(db, induction_id)))
 
 
+@router.delete("/inductions/{induction_id}/batches/{batch_id}/members/{employee_id}")
+def remove_member(induction_id: uuid.UUID, batch_id: uuid.UUID, employee_id: uuid.UUID, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    """Removes the employee from this batch. The employee account and their induction records are kept; an assignment
+    whose assessment has not started is cancelled with it. Refused while their assessment is running."""
+    induction = _induction(db, induction_id, lock=True)  # Serialised with assignments and additions to this induction.
+    result = programmes.remove_member(db, induction, get_batch(db, induction, batch_id), employee_id, user.id)
+    db.commit()
+    return ok(result)
+
+
 @router.get("/inductions/{induction_id}/batches/{batch_id}/eligible")
 def eligible(induction_id: uuid.UUID, batch_id: uuid.UUID, _: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
     induction = _induction(db, induction_id)
