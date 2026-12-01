@@ -11,7 +11,7 @@ import { DialogForm } from "@/features/admin/pages";
 import { Glyph } from "@/features/dashboard/widgets";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import type { InductionCard, OrgUnit, Named } from "@/lib/types";
+import type { InductionCard, Named } from "@/lib/types";
 import { inductionDetailHref, inductionHref } from "./inductionView";
 
 export const INDUCTION_EYEBROW = "L&D ADMIN";
@@ -67,7 +67,7 @@ function InductionHomeInner() {
       <PageTitle
         eyebrow={INDUCTION_EYEBROW}
         title="Induction"
-        description="Manage new-joiner induction programmes, batches and records. Each induction has its own assessment and feedback form, and each employee completes them only once."
+        description="Manage induction programmes, batches and records. Each induction has its own assessment and feedback form. Employees of any department can take part in any induction, and each assigned employee completes each induction once."
         action={
           <Btn kind="primary" onClick={() => setCreating(true)}>
             <Icon name="plus" /> Create Induction
@@ -98,9 +98,9 @@ function InductionCards({ search, onSearch }: { search: string; onSearch: (value
       <Loaded state={state}>
         {(all) => {
           // Create Induction stays in the page heading only, so the empty list does not repeat it.
-          if (!all.length) return <Empty title="No inductions yet." hint="Use Create Induction above to add one for a department, then add batches and employees to it." />;
+          if (!all.length) return <Empty title="No inductions yet." hint="Use Create Induction above to add one, then add batches and employees to it." />;
           const term = search.trim().toLowerCase();
-          const shown = term ? all.filter((i) => `${i.name} ${i.category ?? ""} ${i.department.name}`.toLowerCase().includes(term)) : all;
+          const shown = term ? all.filter((i) => `${i.name} ${i.category ?? ""}`.toLowerCase().includes(term)) : all;
           return (
             <>
               <p className="small" role="status" aria-live="polite">
@@ -147,7 +147,7 @@ function InductionCards({ search, onSearch }: { search: string; onSearch: (value
                           </div>
                         ) : null}
                         <small className="completion-note">
-                          {i.department.name} department · {c.batches} batch{c.batches === 1 ? "" : "es"}.{i.configuration_ready === false ? " Configure its Assessment and Feedback Form before employees can start." : " Assessment and feedback are recorded once per employee."}
+                          {c.batches} batch{c.batches === 1 ? "" : "es"}.{i.configuration_ready === false ? " Configure its Assessment and Feedback Form before employees can start." : " Assessment and feedback are recorded once per employee in this induction."}
                         </small>
                         <div className="row wrap training-card-foot">
                           <BtnLink href={inductionDetailHref(i.id, "batches", { cards: search })} kind="primary">
@@ -174,19 +174,17 @@ function InductionCards({ search, onSearch }: { search: string; onSearch: (value
   );
 }
 
-/** Create or edit an induction card. Its department decides who can be assigned; it cannot change once anyone joined. */
+/** Create or edit an induction card. The name says who provides the content (for example HR Induction or IT
+    Induction); it has no department, and employees of any department can be assigned. */
 export function InductionForm({ induction, onClose, onSaved }: { induction: InductionCard | null; onClose: () => void; onSaved: (id: string) => void }) {
-  const departments = useApi<OrgUnit[]>("/admin/departments");
   const trainers = useApi<(Named & { is_active?: boolean })[]>("/admin/trainers");
   const toast = useToast();
-  const active = (departments.data ?? []).filter((d) => d.is_active || d.id === induction?.department.id);
   const [status, setStatus] = useState(false);
   return (
     <DialogForm
       title={induction ? "Edit induction" : "Create induction"}
       submitLabel={induction ? "Save changes" : "Create induction"}
       onClose={onClose}
-      submitBlockedReason={departments.error ? `Departments could not be loaded. ${departments.error.message}` : !departments.data ? "Loading departments…" : !active.length ? "No active department exists. Add one in Departments & Functions first." : null}
       extraAction={
         induction ? (
           <Btn
@@ -214,7 +212,6 @@ export function InductionForm({ induction, onClose, onSaved }: { induction: Indu
           name: form.get("name"),
           category: form.get("category") || null,
           description: form.get("description") || null,
-          department_id: form.get("department_id"),
           trainer_id: form.get("trainer_id") || null,
         };
         const saved = induction ? await api.patch<InductionCard>(`/admin/inductions/${induction.id}`, body) : await api.post<InductionCard>("/admin/inductions", body);
@@ -223,20 +220,12 @@ export function InductionForm({ induction, onClose, onSaved }: { induction: Indu
       }}
     >
       <TextField label="Induction code" name="code" value={induction?.induction_code ?? "Generated automatically when saved"} readOnly disabled />
-      <TextField label="Induction name *" name="name" required minLength={2} maxLength={200} defaultValue={induction?.name} placeholder="For example IT Induction" />
+      <TextField label="Induction name *" name="name" required minLength={2} maxLength={200} defaultValue={induction?.name} placeholder="For example HR Induction or IT Induction" />
       <TextField label="Category / topic" name="category" maxLength={120} defaultValue={induction?.category ?? ""} />
       <Field label="Description">
         <textarea name="description" maxLength={4000} defaultValue={induction?.description ?? ""} />
       </Field>
-      <SelectField
-        label="Department *"
-        name="department_id"
-        required
-        defaultValue={induction?.department.id}
-        placeholder={departments.data ? "Choose the department this induction is for" : "Loading departments…"}
-        options={active.map((d) => ({ value: d.id, label: `${d.name} (${d.code})` }))}
-      />
-      <p className="small">Only active employees of this department can be added to its batches and assigned.</p>
+      <p className="small">Employees of any department can be added to this induction&apos;s batches and assigned.</p>
       <SelectField label="Trainer" name="trainer_id" placeholder="None" defaultValue={induction?.trainer?.id ?? ""} options={(trainers.data ?? []).filter((t) => t.is_active !== false || t.id === induction?.trainer?.id).map((t) => ({ value: t.id, label: t.name }))} />
     </DialogForm>
   );

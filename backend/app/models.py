@@ -820,13 +820,14 @@ class ReportDelivery(Base):
 
 # ---------- Induction (separate module, 27 Nov 2026) ----------
 # New-joiner induction. Its own tables: no Training table or relationship is shared or made optional. Employees are
-# the shared employee records. The one-time rule (one assessment attempt and one feedback submission per employee
-# across the whole module) is held by unique constraints on employee_id in induction_assignments,
-# induction_attempts and induction_feedback.
+# the shared employee records. An employee of any department can take part in any number of inductions (1 Dec 2026),
+# each once: one assignment, one assessment attempt and one feedback submission per employee per induction, held by
+# unique (employee_id, induction_id) constraints on induction_assignments, induction_attempts and induction_feedback.
 
 class InductionProgramme(Base, Timestamped):
-    """An admin-created induction card (e.g. IT Induction). Belongs to one department: only that department's
-    employees can be assigned."""
+    """An admin-created induction card (e.g. HR Induction: content provided by HR; IT Induction: IT policies). The
+    name says who provides the content, not who can take part: employees of every department can be assigned.
+    department_id is no longer set or used; it keeps the department of inductions created before 1 Dec 2026."""
 
     __tablename__ = "induction_programmes"
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -834,11 +835,10 @@ class InductionProgramme(Base, Timestamped):
     name: Mapped[str] = mapped_column(String(200))
     category: Mapped[str | None] = mapped_column(String(120))
     description: Mapped[str | None] = mapped_column(Text)
-    department_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("departments.id"), index=True)
+    department_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("departments.id"), index=True)  # History only.
     trainer_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("trainers.id"))
     status: Mapped[str] = mapped_column(String(20), default="ACTIVE", index=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("user_accounts.id"))
-    department: Mapped[Department] = relationship()
     trainer: Mapped[Trainer | None] = relationship()
     __table_args__ = (CheckConstraint("status IN ('ACTIVE', 'ARCHIVED')", name="ck_induction_status"),)
 
@@ -958,12 +958,13 @@ class InductionFeedbackForm(Base):
 
 
 class InductionAssignment(Base, Timestamped):
-    """The employee's one induction. employee_id is unique: a second card, month, batch or department change can
-    never give the same person another assessment or feedback."""
+    """An employee's place in one induction. Unique per employee per induction: another batch or month of the same
+    induction can never give the same person a second assessment or feedback for it. Other inductions are separate
+    assignments, each with its own attempt, feedback and status."""
 
     __tablename__ = "induction_assignments"
     id: Mapped[uuid.UUID] = uuid_pk()
-    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"), unique=True)
+    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"))
     induction_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_programmes.id"), index=True)
     batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_batches.id"), index=True)
     department_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("departments.id"))  # At assignment time.
@@ -978,16 +979,19 @@ class InductionAssignment(Base, Timestamped):
     induction: Mapped[InductionProgramme] = relationship()
     batch: Mapped[InductionBatch] = relationship()
     feedback_form: Mapped[InductionFeedbackForm | None] = relationship()
-    __table_args__ = (CheckConstraint("status IN ('ASSIGNED', 'IN_PROGRESS', 'FEEDBACK_PENDING', 'COMPLETED')", name="ck_induction_assignment_status"),)
+    __table_args__ = (
+        UniqueConstraint("employee_id", "induction_id", name="uq_induction_assignment_employee"),
+        CheckConstraint("status IN ('ASSIGNED', 'IN_PROGRESS', 'FEEDBACK_PENDING', 'COMPLETED')", name="ck_induction_assignment_status"),
+    )
 
 
 class InductionAttempt(Base):
-    """The one induction assessment attempt. Unique per employee and per assignment."""
+    """The one assessment attempt of an induction assignment. Unique per assignment and per employee per induction."""
 
     __tablename__ = "induction_attempts"
     id: Mapped[uuid.UUID] = uuid_pk()
     assignment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_assignments.id"), unique=True)
-    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"), unique=True)
+    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"))
     induction_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_programmes.id"), index=True)
     batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_batches.id"), index=True)
     settings_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_assessment_settings.id"))
@@ -1009,6 +1013,7 @@ class InductionAttempt(Base):
     induction: Mapped[InductionProgramme] = relationship()
     questions: Mapped[list["InductionAttemptQuestion"]] = relationship(back_populates="attempt", order_by="InductionAttemptQuestion.display_order")
     security_events: Mapped[list["InductionAttemptSecurityEvent"]] = relationship(order_by="InductionAttemptSecurityEvent.occurred_at")
+    __table_args__ = (UniqueConstraint("employee_id", "induction_id", name="uq_induction_attempt_employee"),)
 
 
 class InductionAttemptQuestion(Base):
@@ -1056,11 +1061,11 @@ class InductionAttemptSecurityEvent(Base):
 
 
 class InductionFeedback(Base):
-    """The employee's one induction feedback submission, with the form version and a copy of its questions."""
+    """The one feedback submission of an induction assignment, with the form version and a copy of its questions."""
 
     __tablename__ = "induction_feedback"
     id: Mapped[uuid.UUID] = uuid_pk()
-    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"), unique=True)
+    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"))
     assignment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_assignments.id"), unique=True)
     attempt_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_attempts.id"), unique=True)
     induction_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("induction_programmes.id"), index=True)
@@ -1076,6 +1081,7 @@ class InductionFeedback(Base):
     signature_name: Mapped[str | None] = mapped_column(String(120))
     signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     employee: Mapped[Employee] = relationship()
+    __table_args__ = (UniqueConstraint("employee_id", "induction_id", name="uq_induction_feedback_employee"),)
 
 
 class InductionExport(Base):

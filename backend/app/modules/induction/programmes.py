@@ -1,8 +1,10 @@
 """Induction cards, their monthly batches, batch members and assignments.
 
-Every card belongs to one department. Only active employees of that department can join its batches or be
-assigned, checked here on the server for single, selected and whole-batch requests alike. An employee has at most
-one assignment in the whole module (unique employee_id), so another card, month or batch can never add a second one.
+An induction's name says who provides its content (HR Induction: HR; IT Induction: IT policies), not who can take
+part (1 Dec 2026). Active learner employees of every department can join its batches and be assigned, checked here on
+the server for single, selected and whole-batch requests alike. An employee can take part in several inductions, each
+once: at most one assignment per employee per induction (unique employee_id + induction_id), so another batch or
+month of the same induction can never add a second one, while another induction is a separate assignment.
 """
 import secrets
 import uuid
@@ -19,7 +21,6 @@ from app.core.enums import AttemptStatus, EmploymentStatus, InductionAssignmentS
 from app.core.errors import ApiError, conflict, not_found, validation
 from app.core.responses import iso
 from app.models import (
-    Department,
     Employee,
     InductionAssignment,
     InductionAttempt,
@@ -42,21 +43,14 @@ class InductionIn(BaseModel):
     name: str = Field(min_length=2, max_length=200)
     category: str | None = Field(default=None, max_length=120)
     description: str | None = Field(default=None, max_length=4000)
-    department_id: uuid.UUID
     trainer_id: uuid.UUID | None = None
 
 
-def _check_links(db: Session, body: InductionIn) -> Department:
-    department = db.get(Department, body.department_id)
-    if department is None:
-        raise validation("Choose a department.", [{"field": "department_id", "message": "This department does not exist."}])
-    if not department.is_active:
-        raise validation("Choose an active department.", [{"field": "department_id", "message": "This department is inactive."}])
+def _check_links(db: Session, body: InductionIn) -> None:
     if body.trainer_id is not None:
         trainer = db.get(Trainer, body.trainer_id)
         if trainer is None or not trainer.is_active:
             raise validation("Choose an active trainer, or leave Trainer empty.", [{"field": "trainer_id", "message": "This trainer is not available."}])
-    return department
 
 
 def create_induction(db: Session, body: InductionIn, actor_id: uuid.UUID) -> InductionProgramme:
@@ -72,30 +66,26 @@ def create_induction(db: Session, body: InductionIn, actor_id: uuid.UUID) -> Ind
         name=body.name,
         category=body.category or None,
         description=body.description or None,
-        department_id=body.department_id,
         trainer_id=body.trainer_id,
         status=InductionStatus.ACTIVE,
         created_by=actor_id,
     )
     db.add(induction)
     db.flush()
-    record_audit(db, actor_id, "INDUCTION_CREATED", "induction_programme", induction.id, after={"code": code, "name": body.name, "department_id": str(body.department_id)})
+    record_audit(db, actor_id, "INDUCTION_CREATED", "induction_programme", induction.id, after={"code": code, "name": body.name})
     return induction
 
 
 def update_induction(db: Session, induction: InductionProgramme, body: InductionIn, actor_id: uuid.UUID) -> InductionProgramme:
-    """Details only. The department cannot change once anyone joined a batch: their eligibility was checked against it."""
+    """Details only. A department kept from before 1 Dec 2026 stays as history; it never limits who can take part."""
     _check_links(db, body)
-    if body.department_id != induction.department_id and db.scalar(select(InductionBatchMember.id).where(InductionBatchMember.induction_id == induction.id).limit(1)) is not None:
-        raise conflict("IN_USE", "The department cannot be changed because employees have already joined this induction's batches. Create a new induction for another department.")
-    before = {"name": induction.name, "department_id": str(induction.department_id)}
+    before = {"name": induction.name}
     induction.name = body.name
     induction.category = body.category or None
     induction.description = body.description or None
-    induction.department_id = body.department_id
     induction.trainer_id = body.trainer_id
     db.flush()
-    record_audit(db, actor_id, "INDUCTION_UPDATED", "induction_programme", induction.id, before=before, after={"name": induction.name, "department_id": str(induction.department_id)})
+    record_audit(db, actor_id, "INDUCTION_UPDATED", "induction_programme", induction.id, before=before, after={"name": induction.name})
     return induction
 
 
@@ -137,7 +127,6 @@ def induction_view(induction: InductionProgramme, counts: dict | None = None, re
         "name": induction.name,
         "category": induction.category,
         "description": induction.description,
-        "department": {"id": str(induction.department.id), "name": induction.department.name, "code": induction.department.code},
         "trainer": {"id": str(induction.trainer.id), "name": induction.trainer.name} if induction.trainer else None,
         "status": induction.status,
         "counts": counts,
@@ -148,7 +137,7 @@ def induction_view(induction: InductionProgramme, counts: dict | None = None, re
 
 
 def list_inductions(db: Session) -> list[dict]:
-    inductions = db.scalars(select(InductionProgramme).options(joinedload(InductionProgramme.department), joinedload(InductionProgramme.trainer)).order_by(InductionProgramme.status, InductionProgramme.name, InductionProgramme.id)).unique().all()
+    inductions = db.scalars(select(InductionProgramme).options(joinedload(InductionProgramme.trainer)).order_by(InductionProgramme.status, InductionProgramme.name, InductionProgramme.id)).unique().all()
     counts = _counts(db, [i.id for i in inductions]) if inductions else {}
     return [induction_view(i, counts.get(i.id), configuration.readiness(db, i.id)["ready"]) for i in inductions]
 
@@ -227,20 +216,19 @@ def list_batches(db: Session, induction: InductionProgramme) -> list[dict]:
 # ---------- Members (the Employees tab) ----------
 
 def list_members(db: Session, induction: InductionProgramme) -> list[dict]:
+    # Only this induction's assignment is joined: the employee's other inductions are separate and never shown here.
     rows = db.execute(
         select(InductionBatchMember, Employee, InductionBatch, InductionAssignment, InductionAttempt)
         .join(Employee, Employee.id == InductionBatchMember.employee_id)
         .join(InductionBatch, InductionBatch.id == InductionBatchMember.batch_id)
-        .outerjoin(InductionAssignment, InductionAssignment.employee_id == InductionBatchMember.employee_id)
+        .outerjoin(InductionAssignment, (InductionAssignment.employee_id == InductionBatchMember.employee_id) & (InductionAssignment.induction_id == induction.id))
         .outerjoin(InductionAttempt, InductionAttempt.assignment_id == InductionAssignment.id)
         .options(joinedload(Employee.department))
         .where(InductionBatchMember.induction_id == induction.id)
         .order_by(Employee.full_name, Employee.employee_code, Employee.id)
     ).all()
     out = []
-    for member, employee, batch, assignment, attempt in rows:
-        # An assignment under another card (made before this membership) belongs to that card, not this one.
-        own = assignment if assignment is not None and assignment.induction_id == induction.id else None
+    for member, employee, batch, own, attempt in rows:
         out.append(
             {
                 "employee_id": str(employee.id),
@@ -254,7 +242,8 @@ def list_members(db: Session, induction: InductionProgramme) -> list[dict]:
                 "status": own.status if own else "NOT_ASSIGNED",
                 "status_label": STATUS_LABEL.get(own.status, own.status) if own else "Not assigned",
                 "assigned_at": iso(own.assigned_at) if own else None,
-                "elsewhere": _context(assignment) if assignment is not None and own is None else None,
+                # Assigned in another batch of this induction (their batch place was moved after assignment).
+                "assigned_batch": batch_view(own.batch) if own and own.batch_id != batch.id else None,
                 "result_status": attempt.result_status if own and attempt else None,
             }
         )
@@ -274,27 +263,30 @@ def _context(assignment: InductionAssignment) -> dict:
 
 # ---------- Eligibility and assignment ----------
 
-def _department_people(db: Session, induction: InductionProgramme):
-    return (
-        select(Employee)
-        .options(joinedload(Employee.department))
-        .where(Employee.department_id == induction.department_id, Employee.employment_status != EmploymentStatus.INACTIVE, is_learner())
-    )
+def _active_people():
+    """Active learner employees of every department: the audience of every induction."""
+    return select(Employee).options(joinedload(Employee.department)).where(Employee.employment_status != EmploymentStatus.INACTIVE, is_learner())
+
+
+def _assigned_reason(assignment: InductionAssignment, induction: InductionProgramme, batch: InductionBatch) -> tuple[str, str]:
+    status = STATUS_LABEL.get(assignment.status, assignment.status)
+    if assignment.batch_id == batch.id:
+        return "ASSIGNED_HERE", f"Already assigned in this batch ({status})."
+    return "ASSIGNED_OTHER_BATCH", f"Already assigned to {induction.name} in {batch_label(assignment.batch)} ({status}). Each employee takes an induction once."
 
 
 def eligible(db: Session, induction: InductionProgramme, batch: InductionBatch) -> list[dict]:
-    """The department's active employees with whether each can be assigned in this batch, and why not."""
-    people = db.scalars(_department_people(db, induction).order_by(Employee.full_name, Employee.employee_code, Employee.id)).unique().all()
-    ids = [p.id for p in people]
-    memberships = {m.employee_id: m for m in db.scalars(select(InductionBatchMember).options(joinedload(InductionBatchMember.batch)).where(InductionBatchMember.induction_id == induction.id, InductionBatchMember.employee_id.in_(ids)))} if ids else {}
-    assignments = {a.employee_id: a for a in db.scalars(select(InductionAssignment).options(joinedload(InductionAssignment.induction), joinedload(InductionAssignment.batch)).where(InductionAssignment.employee_id.in_(ids)))} if ids else {}
+    """Active employees of every department with whether each can be assigned in this batch, and why not. Only this
+    induction's assignments count: being assigned to another induction never prevents joining this one."""
+    people = db.scalars(_active_people().order_by(Employee.full_name, Employee.employee_code, Employee.id)).unique().all()
+    memberships = {m.employee_id: m for m in db.scalars(select(InductionBatchMember).options(joinedload(InductionBatchMember.batch)).where(InductionBatchMember.induction_id == induction.id))}
+    assignments = {a.employee_id: a for a in db.scalars(select(InductionAssignment).options(joinedload(InductionAssignment.batch)).where(InductionAssignment.induction_id == induction.id))}
     out = []
     for p in people:
         member = memberships.get(p.id)
         assignment = assignments.get(p.id)
         if assignment is not None:
-            here = assignment.induction_id == induction.id and assignment.batch_id == batch.id
-            state, reason = ("ASSIGNED_HERE", f"Already assigned in this batch ({STATUS_LABEL.get(assignment.status, assignment.status)}).") if here else ("ASSIGNED_ELSEWHERE", f"Already assigned under {assignment.induction.name} · {batch_label(assignment.batch)} ({STATUS_LABEL.get(assignment.status, assignment.status)}). Each employee takes the induction once.")
+            state, reason = _assigned_reason(assignment, induction, batch)
         elif member is not None and member.batch_id != batch.id:
             state, reason = "OTHER_BATCH", f"Member of {batch_label(member.batch)}. Assign them from that batch."
         else:
@@ -327,9 +319,11 @@ def _skip(employee: Employee | None, employee_id: uuid.UUID, reason: str, existi
 
 
 def assign(db: Session, induction: InductionProgramme, batch: InductionBatch, body: AssignIn, actor_id: uuid.UUID) -> dict:
-    """Assigns the chosen employees in this batch. Each request is checked again here: employees outside the card's
-    department, inactive, already assigned anywhere in Induction, or in another batch of this card are skipped with
-    the reason. Repeating the request assigns no one twice."""
+    """Assigns the chosen employees in this batch, whatever their department. Each request is checked again here:
+    inactive employees, employees already assigned to this induction (in any of its batches) and members of another
+    batch of this induction are skipped with the reason. Assignments to other inductions do not matter. Repeating
+    the request assigns no one twice; the caller holds the induction's row lock, and the unique (employee, induction)
+    constraint keeps a concurrent request from adding a second row."""
     require_active(induction)
     if body.whole_batch:
         ids = list(db.scalars(select(InductionBatchMember.employee_id).where(InductionBatchMember.batch_id == batch.id)))
@@ -339,7 +333,7 @@ def assign(db: Session, induction: InductionProgramme, batch: InductionBatch, bo
         raise validation("This batch has no members to assign." if body.whole_batch else "Select at least one employee.")
     people = {e.id: e for e in db.scalars(select(Employee).options(joinedload(Employee.department)).where(Employee.id.in_(ids), is_learner())).unique()}
     memberships = {m.employee_id: m for m in db.scalars(select(InductionBatchMember).options(joinedload(InductionBatchMember.batch)).where(InductionBatchMember.induction_id == induction.id, InductionBatchMember.employee_id.in_(ids)))}
-    department = induction.department
+    existing_here = {a.employee_id: a for a in db.scalars(select(InductionAssignment).options(joinedload(InductionAssignment.batch)).where(InductionAssignment.induction_id == induction.id, InductionAssignment.employee_id.in_(ids)))}
     now = utcnow()
     assigned, skipped = [], []
     for employee_id in ids:
@@ -350,12 +344,9 @@ def assign(db: Session, induction: InductionProgramme, batch: InductionBatch, bo
         if employee.employment_status == EmploymentStatus.INACTIVE:
             skipped.append(_skip(employee, employee_id, "Inactive employees cannot be assigned."))
             continue
-        if employee.department_id != induction.department_id:
-            skipped.append(_skip(employee, employee_id, f"Not in the {department.name} department, so not eligible for {induction.name}."))
-            continue
-        existing = db.scalar(select(InductionAssignment).options(joinedload(InductionAssignment.induction), joinedload(InductionAssignment.batch)).where(InductionAssignment.employee_id == employee_id))
+        existing = existing_here.get(employee_id)
         if existing is not None:
-            skipped.append(_skip(employee, employee_id, f"Already assigned under {existing.induction.name} · {batch_label(existing.batch)}. Each employee takes the induction once.", _context(existing)))
+            skipped.append(_skip(employee, employee_id, _assigned_reason(existing, induction, batch)[1], _context(existing)))
             continue
         member = memberships.get(employee_id)
         if member is not None and member.batch_id != batch.id:
@@ -368,9 +359,10 @@ def assign(db: Session, induction: InductionProgramme, batch: InductionBatch, bo
                 db.add(InductionAssignment(employee_id=employee_id, induction_id=induction.id, batch_id=batch.id, department_id=employee.department_id, status=InductionAssignmentStatus.ASSIGNED, assigned_at=now, assigned_by=actor_id))
                 db.flush()
         except IntegrityError:
-            # Another request assigned them (or put them in another batch) at the same moment: one record is kept.
-            existing = db.scalar(select(InductionAssignment).where(InductionAssignment.employee_id == employee_id))
-            skipped.append(_skip(employee, employee_id, "Assigned by another request at the same moment. Each employee takes the induction once." if existing else "Joined another batch at the same moment.", _context(existing) if existing else None))
+            # Another request assigned them to this induction (or put them in another of its batches) at the same
+            # moment: one record is kept.
+            existing = db.scalar(select(InductionAssignment).where(InductionAssignment.employee_id == employee_id, InductionAssignment.induction_id == induction.id))
+            skipped.append(_skip(employee, employee_id, f"Assigned to {induction.name} by another request at the same moment. Each employee takes an induction once." if existing else "Joined another batch at the same moment.", _context(existing) if existing else None))
             continue
         assigned.append({"employee_id": str(employee_id), "employee_code": employee.employee_code, "full_name": employee.full_name})
     if assigned:
@@ -381,10 +373,8 @@ def assign(db: Session, induction: InductionProgramme, batch: InductionBatch, bo
 # ---------- New employees straight into a batch ----------
 
 def add_members(db: Session, induction: InductionProgramme, batch: InductionBatch, employees: list[Employee], actor_id: uuid.UUID) -> None:
-    """Called in the same transaction as the employees' creation: both are saved, or neither."""
+    """Called in the same transaction as the employees' creation: both are saved, or neither. Any department."""
     for employee in employees:
-        if employee.department_id != induction.department_id:
-            raise RuntimeError("add_members() was given an employee outside the induction's department.")
         db.add(InductionBatchMember(induction_id=induction.id, batch_id=batch.id, employee_id=employee.id, added_by=actor_id))
     db.flush()
 
@@ -394,7 +384,8 @@ def add_members(db: Session, induction: InductionProgramme, batch: InductionBatc
 def remove_member(db: Session, induction: InductionProgramme, batch: InductionBatch, employee_id: uuid.UUID, actor_id: uuid.UUID, now=None) -> dict:
     """Takes the employee out of this batch. Their employee account and every induction record are kept:
 
-    - Not assigned here (only a batch place, or assigned under another induction): the batch place is removed.
+    - Not assigned to this induction (only a batch place): the batch place is removed. Their other inductions are
+      never touched.
     - Assigned here, assessment not started: the batch place and the pending assignment are removed, so they are no
       longer asked to take the assessment. Nothing had been recorded on it.
     - Assessment running: refused, nothing changes. Try again when it is finished.
@@ -411,8 +402,7 @@ def remove_member(db: Session, induction: InductionProgramme, batch: InductionBa
         raise not_found("This employee is no longer in this batch. Reload the list; nothing was removed.")
     employee = db.get(Employee, employee_id)
     engine.finalise_expired(db, employee_id, now or utcnow())  # A deadline that already passed counts as submitted.
-    assignment = db.scalar(select(InductionAssignment).where(InductionAssignment.employee_id == employee_id).with_for_update().execution_options(populate_existing=True))
-    own = assignment if assignment is not None and assignment.induction_id == induction.id else None
+    own = db.scalar(select(InductionAssignment).where(InductionAssignment.employee_id == employee_id, InductionAssignment.induction_id == induction.id).with_for_update().execution_options(populate_existing=True))
     outcome = "MEMBERSHIP_REMOVED"
     attempt = db.scalar(select(InductionAttempt).where(InductionAttempt.assignment_id == own.id)) if own is not None else None
     if own is not None:

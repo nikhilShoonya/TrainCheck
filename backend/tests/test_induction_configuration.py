@@ -28,8 +28,8 @@ RULES = {"duration_minutes": 15, "violation_limit": 3, "require_fullscreen": Tru
 SIGNED = {"acknowledged": True, "signature_name": "Aarav Sharma"}
 
 
-def create(admin, name: str, world, department: str = "OPS") -> tuple[dict, dict]:
-    induction = admin.post("/admin/inductions", json={"name": name, "department_id": str(world.departments[department].id)}).json()["data"]
+def create(admin, name: str, world) -> tuple[dict, dict]:
+    induction = admin.post("/admin/inductions", json={"name": name}).json()["data"]
     batch = admin.post(f"/admin/inductions/{induction['id']}/batches", json={"year": 2026, "month": 11, "batch_number": 1}).json()["data"]
     return induction, batch
 

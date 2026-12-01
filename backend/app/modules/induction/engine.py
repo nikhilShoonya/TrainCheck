@@ -4,9 +4,11 @@ The rules are the Training engine's (app.modules.assessment.service): the server
 pass/fail; answers are saved with compare-and-set revisions; security events are merged per incident; finalisation is
 row-locked and idempotent. Its scoring helpers are imported, not copied.
 
-The one-time rule: an employee has at most one assignment, one attempt and one feedback row (unique employee_id in
-each table). Starting locks the assignment row, so duplicate or concurrent starts return the same attempt. There is
-no retake: a submitted, timed-out or violation-ended attempt is final.
+The one-time rule is per induction (1 Dec 2026): an employee can be assigned to several inductions, and has at most
+one assignment, one attempt and one feedback row for each (unique employee_id + induction_id in each table). Every
+request names, or resolves to, one assignment, so finishing one induction never touches another. Starting locks all
+of the employee's assignment rows, so duplicate or concurrent starts return the same attempt and two inductions are
+never taken at once. There is no retake: a submitted, timed-out or violation-ended attempt is final.
 """
 import unicodedata
 import uuid
@@ -14,7 +16,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -39,6 +41,7 @@ from app.models import (
     InductionAttemptSecurityEvent,
     InductionFeedback,
     InductionFeedbackForm,
+    InductionProgramme,
 )
 from app.modules.assessment.service import INCIDENT_MERGE_SECONDS, is_pass, truncate_percent
 from app.modules.induction import configuration
@@ -75,8 +78,34 @@ def assessment_title(induction) -> str:
 
 # ---------- Lookups ----------
 
-def own_assignment(db: Session, employee_id: uuid.UUID, lock: bool = False) -> InductionAssignment | None:
-    query = select(InductionAssignment).where(InductionAssignment.employee_id == employee_id)
+def own_assignments(db: Session, employee_id: uuid.UUID) -> list[InductionAssignment]:
+    """Every induction of the employee in the one order used everywhere (the gate, their pages): a running assessment
+    first (its timer is running), then feedback still owed, then unstarted ones by when they were assigned, then
+    completed ones. Ties fall back to the induction name and the assignment ID, so the order never changes by itself."""
+    A = InductionAssignment
+    rank = case(
+        (A.status == InductionAssignmentStatus.IN_PROGRESS, 0),
+        (A.status == InductionAssignmentStatus.FEEDBACK_PENDING, 1),
+        (A.status == InductionAssignmentStatus.ASSIGNED, 2),
+        else_=3,
+    )
+    query = select(A).join(InductionProgramme, InductionProgramme.id == A.induction_id).where(A.employee_id == employee_id)
+    return list(db.scalars(query.order_by(rank, A.assigned_at, InductionProgramme.name, A.id)))
+
+
+def own_assignment(db: Session, employee_id: uuid.UUID, assignment_id: uuid.UUID | None = None, lock: bool = False) -> InductionAssignment | None:
+    """With an ID: that assignment, only when it is the employee's own (otherwise None, whether it exists or not).
+    Without one: the first unfinished induction in queue order, else the most recently completed one."""
+    A = InductionAssignment
+    if assignment_id is None:
+        rows = own_assignments(db, employee_id)
+        open_ = [a for a in rows if a.status != InductionAssignmentStatus.COMPLETED]
+        done = sorted((a for a in rows if a.status == InductionAssignmentStatus.COMPLETED), key=lambda a: (a.completed_at or a.assigned_at, str(a.id)), reverse=True)
+        chosen = (open_ or done or [None])[0]
+        if chosen is None:
+            return None
+        assignment_id = chosen.id
+    query = select(A).where(A.id == assignment_id, A.employee_id == employee_id)
     if lock:
         query = query.with_for_update().execution_options(populate_existing=True)
     return db.scalar(query)
@@ -114,12 +143,36 @@ def _snapshot(settings, question_count: int) -> dict:
     }
 
 
-def start_attempt(db: Session, employee_id: uuid.UUID, acknowledged: bool, now: datetime | None = None) -> InductionAttempt:
-    """Starts the one allowed attempt, or returns the attempt already running on any device."""
+def _lock_all(db: Session, employee_id: uuid.UUID) -> list[InductionAssignment]:
+    """Locks every assignment of the employee, in ID order (so two requests never wait on each other in a cycle)."""
+    A = InductionAssignment
+    return list(db.scalars(select(A).where(A.employee_id == employee_id).order_by(A.id).with_for_update().execution_options(populate_existing=True)))
+
+
+def _blocking_other(db: Session, assignments: list[InductionAssignment], target: InductionAssignment, now: datetime) -> None:
+    """One induction at a time: another induction's running assessment, or its owed feedback, comes first."""
+    for other in assignments:
+        if other.id == target.id:
+            continue
+        if other.status == InductionAssignmentStatus.IN_PROGRESS:
+            running = attempt_of(db, other.id)
+            if running is not None and running.status == AttemptStatus.IN_PROGRESS and running.expires_at > now:
+                raise conflict("ANOTHER_INDUCTION_IN_PROGRESS", f"Finish your {other.induction.name} assessment first. One induction assessment is taken at a time.", {"assignment_id": str(other.id)})
+            if running is not None:
+                finalise_attempt(db, running.id, now=now)
+                db.commit()  # Keep the timed-out result: the error below ends the request's transaction.
+        if other.status == InductionAssignmentStatus.FEEDBACK_PENDING:
+            raise conflict("INDUCTION_FEEDBACK_PENDING", f"Share your {other.induction.name} feedback first. Each induction assessment is followed by its feedback form.", {"assignment_id": str(other.id)})
+
+
+def start_attempt(db: Session, employee_id: uuid.UUID, acknowledged: bool, assignment_id: uuid.UUID | None = None, now: datetime | None = None) -> InductionAttempt:
+    """Starts the one allowed attempt of this induction assignment, or returns its attempt already running on any
+    device. Another induction's attempt or feedback is never affected."""
     now = now or utcnow()
-    assignment = own_assignment(db, employee_id, lock=True)  # Serialises every start for this employee.
+    assignments = _lock_all(db, employee_id)  # Serialises every start for this employee, across all inductions.
+    assignment = own_assignment(db, employee_id, assignment_id)
     if assignment is None:
-        raise not_found("No induction is assigned to you.")
+        raise not_found("This induction is not assigned to you." if assignment_id else "No induction is assigned to you.")
     existing = attempt_of(db, assignment.id)
     if existing is not None:
         if existing.status == AttemptStatus.IN_PROGRESS:
@@ -127,7 +180,8 @@ def start_attempt(db: Session, employee_id: uuid.UUID, acknowledged: bool, now: 
                 return existing
             finalise_attempt(db, existing.id, now=now)
             db.commit()  # Keep the timed-out result: the error below ends the request's transaction.
-        raise conflict("INDUCTION_ALREADY_TAKEN", "You have already taken the induction assessment. It can be taken only once.", {"attempt_id": str(existing.id)})
+        raise conflict("INDUCTION_ALREADY_TAKEN", f"You have already taken the {assignment.induction.name} assessment. Each induction assessment can be taken only once.", {"attempt_id": str(existing.id), "assignment_id": str(assignment.id)})
+    _blocking_other(db, assignments, assignment, now)
     if assignment.induction.status == InductionStatus.ARCHIVED:
         raise conflict("INDUCTION_ARCHIVED", "This induction has been archived, so its assessment is not available. Contact L&D.")
     ready = configuration.readiness(db, assignment.induction_id)  # This induction's own configuration only.
@@ -348,17 +402,17 @@ def finalise_attempt(db: Session, attempt_id: uuid.UUID, reason: SubmissionReaso
 
 
 def finalise_expired(db: Session, employee_id: uuid.UUID, now: datetime) -> None:
-    """A deadline that passes with nobody connected still produces exactly one result."""
+    """A deadline that passes with nobody connected still produces exactly one result, for each of the employee's
+    inductions."""
     import logging
 
-    attempt = db.scalar(select(InductionAttempt).where(InductionAttempt.employee_id == employee_id, InductionAttempt.status == AttemptStatus.IN_PROGRESS, InductionAttempt.expires_at <= now))
-    if attempt is None:
-        return
-    try:
-        with db.begin_nested():
-            finalise_attempt(db, attempt.id, now=now)
-    except Exception:
-        logging.getLogger("traincheck.induction").exception("Could not finalise expired induction attempt %s", attempt.id)
+    expired = db.scalars(select(InductionAttempt.id).where(InductionAttempt.employee_id == employee_id, InductionAttempt.status == AttemptStatus.IN_PROGRESS, InductionAttempt.expires_at <= now)).all()
+    for attempt_id in expired:
+        try:
+            with db.begin_nested():
+                finalise_attempt(db, attempt_id, now=now)
+        except Exception:
+            logging.getLogger("traincheck.induction").exception("Could not finalise expired induction attempt %s", attempt_id)
 
 
 # ---------- Views (employee) ----------
@@ -447,6 +501,7 @@ def result_view(db: Session, attempt: InductionAttempt) -> dict:
     feedback = db.scalar(select(InductionFeedback).where(InductionFeedback.assignment_id == assignment.id))
     return {
         **result_facts(db, attempt),
+        "assignment_id": str(assignment.id),
         "assessment_type": "INDUCTION",
         "training_title": assessment_title(assignment.induction),
         "induction_name": assignment.induction.name,
@@ -467,6 +522,7 @@ class FeedbackIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ratings: dict[str, int] = Field(max_length=configuration.MAX_FEEDBACK_QUESTIONS)
     comment: str | None = Field(default=None, max_length=configuration.MAX_COMMENT)
+    assignment_id: uuid.UUID | None = None  # Which induction's feedback; the one owed now when absent.
     acknowledged: bool = False  # The User Acknowledgement checkbox.
     signature_name: str | None = Field(default=None, max_length=MAX_SIGNATURE * 2)  # The typed-name e-signature.
 
@@ -491,6 +547,7 @@ def feedback_view(db: Session, assignment: InductionAssignment) -> dict:
     form = _form_for(db, assignment)
     snapshot = submitted.form_snapshot if submitted else ({"questions": form.questions, "comment_enabled": form.comment_enabled, "comment_label": form.comment_label} if form else None)
     return {
+        "assignment_id": str(assignment.id),
         "required": assignment.status == InductionAssignmentStatus.FEEDBACK_PENDING and form is not None,
         "submitted": submitted is not None,
         "submitted_at": iso(submitted.submitted_at) if submitted else None,
@@ -507,12 +564,13 @@ def feedback_view(db: Session, assignment: InductionAssignment) -> dict:
     }
 
 
-def submit_feedback(db: Session, employee_id: uuid.UUID, body: FeedbackIn, now: datetime | None = None) -> InductionAssignment:
-    """Saved once. A retry after success returns the saved outcome without a second record; answers cannot be edited."""
+def submit_feedback(db: Session, employee_id: uuid.UUID, body: FeedbackIn, assignment_id: uuid.UUID | None = None, now: datetime | None = None) -> InductionAssignment:
+    """Saved once per induction assignment. A retry after success returns the saved outcome without a second record;
+    answers cannot be edited. Completes only this assignment: the employee's other inductions are unchanged."""
     now = now or utcnow()
-    assignment = own_assignment(db, employee_id, lock=True)
+    assignment = own_assignment(db, employee_id, body.assignment_id or assignment_id, lock=True)
     if assignment is None:
-        raise not_found("No induction is assigned to you.")
+        raise not_found("This induction is not assigned to you." if body.assignment_id else "No induction is assigned to you.")
     if db.scalar(select(InductionFeedback.id).where(InductionFeedback.assignment_id == assignment.id)) is not None:
         return assignment  # Already saved (a retried request): the same outcome, nothing new.
     if assignment.status != InductionAssignmentStatus.FEEDBACK_PENDING:

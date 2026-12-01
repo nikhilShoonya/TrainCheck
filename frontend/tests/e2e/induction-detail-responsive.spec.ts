@@ -9,7 +9,7 @@ const BATCH = { id: "batch-1", label: "November 2026 · Batch 1 · Synthetic Res
 function newWorld() {
   const member = (i: number, name: string, status: string) => ({
     employee_id: `employee-${i}`, employee_code: `S${100 + i}`, full_name: name, department: "Synthetic Resource", employment_status: "ACTIVE", batch: BATCH,
-    added_at: "2026-11-27T07:52:00Z", assignment_id: status === "NOT_ASSIGNED" ? null : `assignment-${i}`, status, status_label: status, assigned_at: null, elsewhere: null, result_status: null,
+    added_at: "2026-11-27T07:52:00Z", assignment_id: status === "NOT_ASSIGNED" ? null : `assignment-${i}`, status, status_label: status, assigned_at: null, assigned_batch: null, result_status: null,
   });
   return {
     members: [member(1, "Synthetic Alpha", "ASSIGNED"), member(2, "Synthetic Beta", "NOT_ASSIGNED"), member(3, "Synthetic Gamma", "IN_PROGRESS")],
@@ -29,12 +29,18 @@ async function mockApi(context: BrowserContext, world: ReturnType<typeof newWorl
     if (path === "/auth/me") return json({ user: { id: "synthetic-admin", employee_id: "admin-employee", employee_code: "ADMIN", full_name: "Synthetic Admin", email: "admin@example.test", roles: ["LD_ADMIN", "EMPLOYEE"], primary_role: "LD_ADMIN", features: { behaviour: false } } });
     if (path === "/me/access-state") return json({ access_status: "DASHBOARD_ALLOWED", pending_count: 0, next_action: "OPEN_DASHBOARD", queue: [], unavailable: [], feedback_due: null, next_change_at: null, server_now: new Date().toISOString() });
     if (path === `/admin/inductions/${INDUCTION}`)
-      return json({ id: INDUCTION, induction_code: "IND-SYN", name: "Synthetic Resource", category: null, description: null, department: { id: "dept-1", name: "Synthetic Resource", code: "SR" }, trainer: null, status: "ACTIVE", counts: { assigned: 2, completed: 0, pending: 2, assessment_submitted: 0, batches: 1, members: world.members.length }, created_at: "2026-11-27T07:52:00Z" });
+      return json({ id: INDUCTION, induction_code: "IND-SYN", name: "Synthetic Resource", category: null, description: null, trainer: null, status: "ACTIVE", counts: { assigned: 2, completed: 0, pending: 2, assessment_submitted: 0, batches: 1, members: world.members.length }, created_at: "2026-11-27T07:52:00Z" });
     if (path === `/admin/inductions/${INDUCTION}/batches`) {
       world.batchLoads += 1;
       return json([{ ...BATCH, members: world.members.length, assigned: 2, assessment_submitted: 0, feedback_submitted: 0, completed: 0, created_at: "2026-11-27T07:52:00Z" }]);
     }
     if (path === `/admin/inductions/${INDUCTION}/members`) return json(world.members);
+    if (path === `/admin/inductions/${INDUCTION}/batches/${BATCH.id}/eligible`)
+      // 85 synthetic employees of several departments, as in a real Assign Employees list.
+      return json(Array.from({ length: 85 }, (_, i) => ({
+        employee_id: `eligible-${i}`, employee_code: String(1000 + i), full_name: `Synthetic Person ${String(i + 1).padStart(2, "0")}`,
+        department: ["Customer Support", "Sales", "Human Resource", "Finance"][i % 4], in_batch: false, eligible: true, state: "ELIGIBLE", reason: null, existing: null,
+      })));
     const removal = path.match(new RegExp(`^/admin/inductions/${INDUCTION}/batches/${BATCH.id}/members/(.+)$`));
     if (removal && request.method() === "DELETE") {
       world.removals.push(removal[1]);
@@ -149,6 +155,29 @@ test.describe("Induction detail page (mocked API)", () => {
     await expect(page.getByRole("button", { name: /^Remove Synthetic Alpha/ })).toHaveCount(0);
     await expect.poll(() => world.batchLoads).toBeGreaterThan(batchLoads);
   });
+
+  for (const width of [1280, 390]) {
+    test(`Assign Employees shows five rows and scrolls the rest inside the box at ${width}px`, async ({ page }) => {
+      await open(page, width);
+      await page.getByRole("button", { name: "Assign Employees" }).click();
+      const dialog = page.getByRole("dialog", { name: "Assign employees" });
+      const list = dialog.getByRole("group", { name: "Employees to assign" });
+      await expect(list.locator("label")).toHaveCount(85);
+      const box = await list.evaluate((el) => {
+        const top = el.getBoundingClientRect().top;
+        const bottom = el.getBoundingClientRect().bottom;
+        const rows = new Set([...el.querySelectorAll("label")].filter((l) => l.getBoundingClientRect().bottom <= bottom + 1).map((l) => Math.round(l.getBoundingClientRect().top - top)));
+        return { scrolls: el.scrollHeight > el.clientHeight + 1, overflow: getComputedStyle(el).overflowY, fullRows: rows.size };
+      });
+      expect(box).toEqual({ scrolls: true, overflow: "auto", fullRows: 5 });
+      // The last employee is reached by scrolling inside the box, and can be chosen.
+      const last = list.getByText("Synthetic Person 85");
+      await last.scrollIntoViewIfNeeded();
+      await list.locator("label").last().locator("input").check();
+      await expect(dialog.getByText("1 selected")).toBeVisible();
+      await page.screenshot({ path: `test-results/induction-assign-list-${width}.png` });
+    });
+  }
 
   test("a refused removal shows the reason and keeps the row", async ({ page }) => {
     await open(page, 390);

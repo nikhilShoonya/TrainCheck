@@ -219,26 +219,17 @@ def assign(induction_id: uuid.UUID, body: programmes.AssignIn, user: CurrentUser
 
 # ---------- Add employees into a batch (the existing single form and file import) ----------
 
-def _department_problem(induction: InductionProgramme, department, field: str) -> dict | None:
-    if department is not None and department.id != induction.department_id:
-        return {"field": field, "message": f"{induction.name} is for the {induction.department.name} department. Choose {induction.department.name}, or add this employee from Employee Assignments."}
-    return None
-
-
 @router.post("/inductions/{induction_id}/batches/{batch_id}/employees", dependencies=[expensive("import")])
 def add_employee(induction_id: uuid.UUID, batch_id: uuid.UUID, body: EmployeeIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
     """The existing New Employee form, with the batch chosen. The employee and their batch place are saved together.
-    No assessment is assigned: that stays an explicit Assign Employees step."""
+    The employee keeps the department chosen in the form; any department can join any induction. No assessment is
+    assigned: that stays an explicit Assign Employees step."""
     induction = _induction(db, induction_id)
     programmes.require_active(induction)
     batch = get_batch(db, induction, batch_id)
 
     def check():
-        person = _single_candidate(db, body)
-        problem = _department_problem(induction, person.department, "department_id")
-        if problem:
-            person.errors.append(problem)
-        return person
+        return _single_candidate(db, body)
 
     person = check()
     db.rollback()  # Releases the connection while the password is hashed.
@@ -259,17 +250,13 @@ def add_employee(induction_id: uuid.UUID, batch_id: uuid.UUID, body: EmployeeIn,
 
 
 def _batch_file(db: Session, induction: InductionProgramme, rows: list[list[str]]) -> list:
-    checked = people.validate_file(db, people.candidates_from_rows(rows))
-    for person in checked:
-        problem = _department_problem(induction, person.department, people.FILE_LABELS["department"])
-        if problem:
-            person.errors.append(problem)
-    return checked
+    """The existing employee file check, unchanged: rows of any department can join the induction's batch."""
+    return people.validate_file(db, people.candidates_from_rows(rows))
 
 
 @router.post("/inductions/{induction_id}/batches/{batch_id}/employees/import/preview", dependencies=[expensive("import")])
 def preview_batch_import(induction_id: uuid.UUID, batch_id: uuid.UUID, file: UploadFile = File(...), _: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    """The existing employee file check, plus: every row's department must be the induction's. Saves nothing."""
+    """The existing employee file check, for this batch. Saves nothing."""
     induction = _induction(db, induction_id)
     batch = get_batch(db, induction, batch_id)
     name, rows = _read_people_rows(file)

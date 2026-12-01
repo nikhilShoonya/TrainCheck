@@ -66,17 +66,21 @@ export interface AccessState {
   countdown?: { obligation_id: string; training_title: string; due_at: string; timezone: string | null } | null;
   /** When the next countdown begins, so an open page re-checks then (server clock). */
   countdown_starts_at?: string | null;
-  /** The employee's induction, when one is waiting: required now (INDUCTION_*), or UNAVAILABLE (not ready, never blocking). */
+  /** The employee's next induction, when one is waiting: required now (INDUCTION_*), or UNAVAILABLE (not ready, never blocking). */
   induction?: InductionRequirement | null;
 }
 
 export interface InductionRequirement {
   kind: "ASSESSMENT" | "FEEDBACK" | "UNAVAILABLE";
   assignment_id: string;
+  induction_id?: string;
   induction_name: string;
   attempt_id?: string | null;
   in_progress?: boolean;
   reason?: string;
+  /** How many inductions are still required, this one included, and which, in the order they are taken. */
+  pending?: number;
+  queue?: { assignment_id: string; induction_name: string; kind: "ASSESSMENT" | "FEEDBACK" }[];
 }
 
 export interface Summary {
@@ -470,7 +474,6 @@ export interface InductionCard {
   name: string;
   category: string | null;
   description: string | null;
-  department: { id: string; name: string; code: string };
   trainer: { id: string; name: string } | null;
   status: "ACTIVE" | "ARCHIVED";
   counts: { assigned: number; completed: number; pending: number; assessment_submitted: number; batches: number; members: number } | null;
@@ -568,7 +571,8 @@ export interface InductionMember {
   status: InductionAssignmentStatus | "NOT_ASSIGNED";
   status_label: string;
   assigned_at: string | null;
-  elsewhere: InductionAssignmentContext | null;
+  /** Their assignment in this induction is in another batch (their batch place moved after assignment). */
+  assigned_batch: InductionBatch | null;
   result_status: "PASSED" | "NOT_PASSED" | null;
 }
 
@@ -589,7 +593,8 @@ export interface InductionEligible {
   department: string | null;
   in_batch: boolean;
   eligible: boolean;
-  state: "ELIGIBLE" | "IN_BATCH" | "ASSIGNED_HERE" | "ASSIGNED_ELSEWHERE" | "OTHER_BATCH";
+  /** Only this induction counts: assignments to other inductions never make anyone ineligible. */
+  state: "ELIGIBLE" | "IN_BATCH" | "ASSIGNED_HERE" | "ASSIGNED_OTHER_BATCH" | "OTHER_BATCH";
   reason: string | null;
   existing: InductionAssignmentContext | null;
 }
@@ -697,11 +702,27 @@ export interface InductionExportRow {
   created_at: string;
 }
 
+/** One of the employee's inductions, in the list on GET /me/induction. */
+export interface MyInductionSummary {
+  assignment_id: string;
+  induction: { id: string; name: string; description: string | null };
+  batch_label: string;
+  status: InductionAssignmentStatus;
+  assigned_at: string;
+  completed_at: string | null;
+  attempt: { id: string; status: string; result_status: "PASSED" | "NOT_PASSED" | null; submitted_at: string | null } | null;
+}
+
+/** GET /me/induction[?assignment_id=]. The top-level fields describe one induction (the one asked for, else the one
+    required now); `inductions` lists every induction of the employee in the order they are taken. */
 export interface MyInduction {
   assigned: boolean;
+  inductions: MyInductionSummary[];
+  /** How many inductions are still required, the described one included when it is. */
+  pending: number;
   assignment_id?: string;
   status?: InductionAssignmentStatus;
-  induction?: { id: string; name: string; description: string | null; department: string };
+  induction?: { id: string; name: string; description: string | null };
   assessment_title?: string;
   batch_label?: string;
   assigned_at?: string;
@@ -714,6 +735,7 @@ export interface MyInduction {
 }
 
 export interface InductionResult extends InductionResultFacts {
+  assignment_id: string;
   assessment_type: "INDUCTION";
   training_title: string;
   induction_name: string;
@@ -728,6 +750,7 @@ export interface InductionResult extends InductionResultFacts {
 }
 
 export interface InductionFeedbackView {
+  assignment_id: string;
   required: boolean;
   submitted: boolean;
   submitted_at: string | null;
@@ -742,4 +765,6 @@ export interface InductionFeedbackView {
   questions: { key: string; text: string; section: string; short_label: string; options: { value: number; label: string }[]; stars: boolean; low_label: string; high_label: string }[];
   comment_enabled: boolean;
   comment_label: string | null;
+  /** Returned by POST /me/induction/feedback: the gate decision after this induction, so the page knows what is next. */
+  access_state?: AccessState;
 }

@@ -1,6 +1,6 @@
 /* Pure helpers for the Induction pages (no React), so unit tests can load them directly. */
 
-import type { InductionAssignmentStatus, InductionBatch, InductionFormQuestion } from "@/lib/types";
+import type { InductionAssignmentStatus, InductionBatch, InductionFormQuestion, MyInductionSummary } from "@/lib/types";
 
 export const INDUCTION_HOME = "/lnd/induction";
 
@@ -187,6 +187,41 @@ export function percentShown(value: number | null | undefined): string {
   return value === null || value === undefined ? "—" : `${value}%`;
 }
 
+/* ---------- An employee's several inductions (1 Dec 2026) ---------- */
+
+export const INDUCTION_GATE = "/induction";
+export const INDUCTION_RESULT = "/induction/result";
+
+/** The result page of one induction. Without an ID it shows the induction whose feedback is owed now. */
+export function inductionResultHref(assignmentId?: string | null): string {
+  return assignmentId ? `${INDUCTION_RESULT}?assignment=${encodeURIComponent(assignmentId)}` : INDUCTION_RESULT;
+}
+
+/** The employee's other unfinished inductions after this one, in the order they are taken (the server's order). */
+export function remainingInductions(inductions: Pick<MyInductionSummary, "assignment_id" | "status" | "induction">[], currentId: string | null | undefined): string[] {
+  return inductions.filter((i) => i.assignment_id !== currentId && i.status !== "COMPLETED").map((i) => i.induction.name);
+}
+
+/** "IT Induction", "IT Induction and HR Induction", "A, B and C". */
+export function joinNames(names: string[]): string {
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** The line shown when more than one induction is waiting, or null for a single one. */
+export function pendingNote(pending: number, current: string, remaining: string[]): string | null {
+  if (pending <= 1 || !remaining.length) return null;
+  return `You have ${pending} inductions to complete. ${current} comes first, then ${joinNames(remaining)}. Each has its own assessment and feedback form.`;
+}
+
+/** What an employee's induction shows in their list: its assessment state, from the attempt. */
+export function assessmentLabel(attempt: MyInductionSummary["attempt"]): string {
+  if (!attempt) return "Not started";
+  if (attempt.result_status === "PASSED") return "Passed";
+  if (attempt.result_status === "NOT_PASSED") return "Not passed";
+  return "In progress";
+}
+
 /* ---------- The Induction Feedback Form (30 Nov 2026; induction only) ---------- */
 
 export const MAX_SIGNATURE = 120;
@@ -204,6 +239,8 @@ export interface InductionFormQuestionView {
 }
 
 export interface InductionFormView {
+  /** The employee's induction assignment the form is for (absent in L&D's preview). */
+  assignment_id?: string;
   induction_name: string;
   questions: InductionFormQuestionView[];
   comment_enabled: boolean;

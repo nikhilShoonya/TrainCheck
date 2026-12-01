@@ -675,6 +675,10 @@ td .badge.warning{margin-left:8px}
 @media(max-width:640px){.btn.page-return{min-height:44px;margin:10px 0 8px}}
 
 /* ---------- Induction (27 Nov 2026): tabs drawn with the existing buttons, and records spacing ---------- */
+/* Assign Employees: five rows of employees, the rest scroll inside the box. A row is 10px padding above and below and
+   two 22px lines (name, then department), so five rows and their 8px gaps are exact. */
+.induction-assign-list{--assign-row:64px;max-height:calc(var(--assign-row) * 5 + 8px * 4);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-right:4px;align-content:start}
+.induction-assign-list label,.induction-assign-list small{line-height:22px}
 .induction-tabs{gap:8px;margin:0 0 18px}
 .induction-tabs .btn{min-height:36px}
 .induction-subtabs{padding-bottom:12px;border-bottom:1px solid #e6eaed}

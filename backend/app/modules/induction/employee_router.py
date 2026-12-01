@@ -1,8 +1,11 @@
-"""The employee's own induction: entry state, the one assessment attempt, its result and the feedback form.
+"""The employee's own inductions: entry state, each induction's one assessment attempt, its result and its feedback
+form. An employee can have several inductions (1 Dec 2026); a request names the induction assignment it is for
+(assignment_id), or, without one, means the induction the gate requires now. Attempt routes are scoped by the attempt,
+which belongs to exactly one assignment.
 
 These routes are on the gate-exempt allowlist (tests/test_gate.py): they are what the INDUCTION_REQUIRED and
 INDUCTION_FEEDBACK_REQUIRED gates ask for. Each still needs the employee's session, and every attempt, question and
-feedback request is checked against the signed-in employee's own assignment on the server.
+feedback request is checked against the signed-in employee's own assignments on the server.
 """
 import uuid
 
@@ -19,13 +22,14 @@ from app.core.responses import iso, ok
 from app.core.routing import ReleasingRoute
 from app.modules.assessment.gate import access_state
 from app.modules.induction import engine
-from app.modules.induction.gate import employee_state
+from app.modules.induction.gate import employee_state, requirement
 
 router = APIRouter(route_class=ReleasingRoute, prefix="/me/induction", tags=["Induction (employee)"])
 
 
 class StartIn(BaseModel):
     instructions_acknowledged: bool = False
+    assignment_id: uuid.UUID | None = None  # Which induction; the one the gate requires now when absent.
 
 
 class SaveAnswerIn(BaseModel):
@@ -42,17 +46,26 @@ class SecurityEventIn(BaseModel):
     event_type: SecurityEventType
 
 
+def _required_now(db: Session, user: CurrentUser, kinds: tuple[str, ...]) -> uuid.UUID | None:
+    """The assignment the gate requires now, when it requires one of these kinds."""
+    found = requirement(db, user.employee_id, utcnow())
+    return uuid.UUID(found["assignment_id"]) if found and found["kind"] in kinds else None
+
+
 @router.get("")
-def my_induction(user: CurrentUser = Depends(require_session), db: Session = Depends(get_db)) -> dict:
-    state = employee_state(db, user.employee_id, utcnow())
+def my_induction(assignment_id: uuid.UUID | None = None, user: CurrentUser = Depends(require_session), db: Session = Depends(get_db)) -> dict:
+    state = employee_state(db, user.employee_id, utcnow(), assignment_id)
+    if assignment_id is not None and state.get("assignment_id") != str(assignment_id):
+        raise not_found("This induction is not assigned to you.")
     db.commit()  # Keeps a timeout finalised while reading, and any not-ready alert.
     return ok(state)
 
 
 @router.post("/attempt")
 def start(body: StartIn, user: CurrentUser = Depends(require_session), db: Session = Depends(get_db)) -> dict:
-    """Starts the one attempt, or returns the attempt already running. Never a second attempt."""
-    attempt = engine.start_attempt(db, user.employee_id, body.instructions_acknowledged)
+    """Starts this induction's one attempt, or returns the attempt already running. Never a second attempt."""
+    assignment_id = body.assignment_id or _required_now(db, user, ("ASSESSMENT",))
+    attempt = engine.start_attempt(db, user.employee_id, body.instructions_acknowledged, assignment_id)
     db.commit()
     return ok(engine.attempt_view(db, attempt))
 
@@ -115,15 +128,19 @@ def result(attempt_id: uuid.UUID, user: CurrentUser = Depends(require_session), 
 
 
 @router.get("/feedback")
-def get_feedback(user: CurrentUser = Depends(require_session), db: Session = Depends(get_db)) -> dict:
-    assignment = engine.own_assignment(db, user.employee_id)
+def get_feedback(assignment_id: uuid.UUID | None = None, user: CurrentUser = Depends(require_session), db: Session = Depends(get_db)) -> dict:
+    """This induction's feedback form (as frozen when its assessment started), or the one owed now."""
+    chosen = assignment_id or _required_now(db, user, ("FEEDBACK",))
+    assignment = engine.own_assignment(db, user.employee_id, chosen)
     if assignment is None:
-        raise not_found("No induction is assigned to you.")
+        raise not_found("This induction is not assigned to you." if assignment_id else "No induction is assigned to you.")
+    db.commit()  # Keeps a timeout finalised while deciding.
     return ok(engine.feedback_view(db, assignment))
 
 
 @router.post("/feedback")
 def submit_feedback(body: engine.FeedbackIn, user: CurrentUser = Depends(require_session), db: Session = Depends(get_db)) -> dict:
-    assignment = engine.submit_feedback(db, user.employee_id, body)
+    """Saves this induction's feedback once, completing that induction only."""
+    assignment = engine.submit_feedback(db, user.employee_id, body, None if body.assignment_id else _required_now(db, user, ("FEEDBACK",)))
     db.commit()
-    return ok(engine.feedback_view(db, assignment))
+    return ok({**engine.feedback_view(db, assignment), "access_state": access_state(db, user.employee_id)})

@@ -87,8 +87,8 @@ def user_payload(user: CurrentUser, db: Session) -> dict:
         "features": {
             "behaviour": get_settings().behaviour_enabled,
             "password_change": may_change_own_password(user),
-            # The employee's own Induction page is offered only to people who have an induction.
-            "induction": db.scalar(select(InductionAssignment.id).where(InductionAssignment.employee_id == e.id)) is not None,
+            # The employee's own Induction page is offered only to people who have at least one induction.
+            "induction": db.scalar(select(InductionAssignment.id).where(InductionAssignment.employee_id == e.id).limit(1)) is not None,
         },
     }
 

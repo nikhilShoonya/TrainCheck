@@ -28,7 +28,7 @@ def count(db, model, *where) -> int:
 def setup(world, client_for, *assign: Employee):
     """An OPS induction with one batch; `assign` are assigned in it through the real endpoint."""
     admin = client_for(world.admin)
-    induction = admin.post("/admin/inductions", json={"name": "Ops Induction", "department_id": str(world.departments["OPS"].id)}).json()["data"]
+    induction = admin.post("/admin/inductions", json={"name": "Ops Induction"}).json()["data"]
     batch = admin.post(f"/admin/inductions/{induction['id']}/batches", json={"year": 2026, "month": 11, "batch_number": 1}).json()["data"]
     if assign:
         result = admin.post(f"/admin/inductions/{induction['id']}/assignments", json={"batch_id": batch["id"], "employee_ids": [str(e.id) for e in assign]}).json()["data"]

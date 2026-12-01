@@ -27,18 +27,18 @@ async function mockApi(context: BrowserContext, world: ReturnType<typeof newWorl
     if (path === "/me/access-state")
       return json({ access_status: role === "EMPLOYEE" && !submitted ? "INDUCTION_FEEDBACK_REQUIRED" : "DASHBOARD_ALLOWED", pending_count: 0, next_action: "OPEN_DASHBOARD", queue: [], unavailable: [], feedback_due: null, next_change_at: null, server_now: new Date().toISOString() });
     if (path === "/me/induction")
-      return json({ assigned: true, assignment_id: "assignment-1", status: submitted ? "COMPLETED" : "FEEDBACK_PENDING", induction: { id: INDUCTION, name: "HR Induction", description: null, department: "Synthetic HR" }, assessment_title: "HR Induction Assessment", batch_label: "November 2026 · Batch 1", ready: true, requirement: submitted ? null : "FEEDBACK", facts: null, attempt: { id: ATTEMPT, status: "SUBMITTED", result_status: "PASSED", submitted_at: "2026-11-30T09:00:00Z", expires_at: "2026-11-30T09:15:00Z" }, active_attempt_id: null });
+      return json({ assigned: true, pending: submitted ? 0 : 1, inductions: [], assignment_id: "assignment-1", status: submitted ? "COMPLETED" : "FEEDBACK_PENDING", induction: { id: INDUCTION, name: "HR Induction", description: null }, assessment_title: "HR Induction Assessment", batch_label: "November 2026 · Batch 1", ready: true, requirement: submitted ? null : "FEEDBACK", facts: null, attempt: { id: ATTEMPT, status: "SUBMITTED", result_status: "PASSED", submitted_at: "2026-11-30T09:00:00Z", expires_at: "2026-11-30T09:15:00Z" }, active_attempt_id: null });
     if (path === `/me/induction/attempts/${ATTEMPT}/result`)
       return json({ attempt_id: ATTEMPT, attempt_status: "SUBMITTED", score_percent: 80, result_status: "PASSED", pass_mark_percent: 60, obtained_marks: 4, total_marks: 5, started_at: "2026-11-30T08:50:00Z", submitted_at: "2026-11-30T09:00:00Z", submission_reason: "MANUAL", time_taken_seconds: 600, question_count: 5, answered_count: 5, correct_count: 4, settings_version: 1, topics: [], violations: [], assessment_type: "INDUCTION", training_title: "HR Induction Assessment", induction_name: "HR Induction", batch_label: "November 2026 · Batch 1", attempt_number: 1, max_attempts: 1, explanations_enabled: false, induction_status: "FEEDBACK_PENDING", feedback_submitted: false, feedback_submitted_at: null, completed_at: null });
     if (path === "/me/induction/feedback" && request.method() === "POST") {
       world.posted.push(request.postDataJSON());
       const body = request.postDataJSON();
-      return json({ required: false, submitted: true, submitted_at: "2026-11-30T09:05:00Z", training_title: "HR Induction", induction_name: "HR Induction", description: "", acknowledgement: "", signature_name: body.signature_name, signed_at: "2026-11-30T09:05:00Z", form_version: 1, questions: QUESTIONS, comment_enabled: true, comment_label: null });
+      return json({ assignment_id: "assignment-1", required: false, submitted: true, submitted_at: "2026-11-30T09:05:00Z", training_title: "HR Induction", induction_name: "HR Induction", description: "", acknowledgement: "", signature_name: body.signature_name, signed_at: "2026-11-30T09:05:00Z", form_version: 1, questions: QUESTIONS, comment_enabled: true, comment_label: null });
     }
     if (path === "/me/induction/feedback")
-      return json({ required: true, submitted: false, submitted_at: null, training_title: "HR Induction", induction_name: "HR Induction", description: "When you submit this form, it will not automatically collect your details like name and email address unless you provide it yourself.", acknowledgement: "I confirm that this feedback reflects my induction experience.", signature_name: null, signed_at: null, form_version: 1, questions: QUESTIONS, comment_enabled: true, comment_label: null });
+      return json({ assignment_id: "assignment-1", required: true, submitted: false, submitted_at: null, training_title: "HR Induction", induction_name: "HR Induction", description: "When you submit this form, it will not automatically collect your details like name and email address unless you provide it yourself.", acknowledgement: "I confirm that this feedback reflects my induction experience.", signature_name: null, signed_at: null, form_version: 1, questions: QUESTIONS, comment_enabled: true, comment_label: null });
     if (path === `/admin/inductions/${INDUCTION}`)
-      return json({ id: INDUCTION, induction_code: "IND-HR", name: "HR Induction", category: null, description: null, department: { id: "dept-1", name: "Synthetic HR", code: "HR" }, trainer: null, status: "ACTIVE", counts: { assigned: 0, completed: 0, pending: 0, assessment_submitted: 0, batches: 1, members: 0 }, configuration_ready: world.configured, created_at: "2026-11-27T07:52:00Z" });
+      return json({ id: INDUCTION, induction_code: "IND-HR", name: "HR Induction", category: null, description: null, trainer: null, status: "ACTIVE", counts: { assigned: 0, completed: 0, pending: 0, assessment_submitted: 0, batches: 1, members: 0 }, configuration_ready: world.configured, created_at: "2026-11-27T07:52:00Z" });
     if (path === `/admin/inductions/${INDUCTION}/configuration`) {
       const ready = world.configured;
       return json({
@@ -106,7 +106,7 @@ test.describe("Induction Feedback Form (mocked API)", () => {
 
       await submit.click();
       await expect(dialog).toBeHidden();
-      expect(world.posted).toEqual([{ ratings: { q1: 4, q2: 5, q3: 4 }, comment: "Clear and friendly.", acknowledged: true, signature_name: "Aarav Sharma" }]);
+      expect(world.posted).toEqual([{ assignment_id: "assignment-1", ratings: { q1: 4, q2: 5, q3: 4 }, comment: "Clear and friendly.", acknowledged: true, signature_name: "Aarav Sharma" }]);
       await expect(page.getByText("Thank you for your feedback.")).toBeVisible();
     });
   }

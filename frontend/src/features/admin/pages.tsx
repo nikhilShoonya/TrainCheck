@@ -1062,12 +1062,12 @@ function AssignDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (res
 
 /* ---------- Add Employee: one by form, or many from a file ---------- */
 
-/** Set when employees are added from a selected induction: they join the chosen batch of that induction (its
-    department only). Creating or importing never assigns the induction assessment: that stays Assign Employees. */
+/** Set when employees are added from a selected induction: they join the chosen batch of that induction, whatever
+    their department (each keeps their own). Creating or importing never assigns the induction assessment: that stays
+    Assign Employees. */
 export interface EmployeeBatchContext {
   inductionId: string;
   inductionName: string;
-  department: { id: string; name: string; code: string };
   batches: { id: string; label: string }[];
   defaultBatchId?: string;
   onAdded: () => void;
@@ -1094,7 +1094,7 @@ export function AddEmployeeDialog({ onClose, batchContext }: { onClose: () => vo
       </div>
       <p className="small">
         {PASSWORD_RULE}{" "}
-        {batchContext ? `Employees join the batch you choose in ${batchContext.inductionName} (${batchContext.department.name} department). Adding an employee does not assign the induction assessment: use Assign Employees afterwards.` : "Adding an employee does not assign any training."}
+        {batchContext ? `Employees of any department join the batch you choose in ${batchContext.inductionName}. Adding an employee does not assign the induction assessment: use Assign Employees afterwards.` : "Adding an employee does not assign any training."}
       </p>
       <div className="dialog-actions">
         <Btn onClick={onClose}>Cancel</Btn>
@@ -1105,8 +1105,8 @@ export function AddEmployeeDialog({ onClose, batchContext }: { onClose: () => vo
 
 function NewEmployeeForm({ onBack, onClose, batchContext }: { onBack: () => void; onClose: () => void; batchContext?: EmployeeBatchContext }) {
   const departments = useApi<OrgUnit[]>("/admin/departments");
-  // In an induction only its department can join a batch, so it is the one choice offered (the server checks it too).
-  const choices = activeDepartments(departments.data).filter((d) => !batchContext || d.id === batchContext.department.id);
+  // Every active department, also inside an induction: any department can join any induction's batch.
+  const choices = activeDepartments(departments.data);
   const toast = useToast();
   return (
     <DialogForm
@@ -1119,9 +1119,7 @@ function NewEmployeeForm({ onBack, onClose, batchContext }: { onBack: () => void
           : !departments.data
             ? "Loading departments…"
             : !choices.length
-              ? batchContext
-                ? `The ${batchContext.department.name} department is inactive. Activate it in Departments & Functions first.`
-                : "No active department exists. Add one in Departments & Functions first."
+              ? "No active department exists. Add one in Departments & Functions first."
               : batchContext && !batchContext.batches.length
                 ? "Create a batch first."
                 : null
@@ -1154,7 +1152,7 @@ function NewEmployeeForm({ onBack, onClose, batchContext }: { onBack: () => void
       </div>
       <div className="form-grid">
         <TextField label="Joining date *" name="joining_date" type="date" required min="1900-01-01" max="2100-12-31" />
-        <SelectField label="Department *" name="department_id" required defaultValue={batchContext?.department.id} placeholder={batchContext ? undefined : departments.data ? "Choose an active department" : "Loading departments…"} options={choices.map((d) => ({ value: d.id, label: `${d.name} (${d.code})` }))} />
+        <SelectField label="Department *" name="department_id" required placeholder={departments.data ? "Choose an active department" : "Loading departments…"} options={choices.map((d) => ({ value: d.id, label: `${d.name} (${d.code})` }))} />
       </div>
       {batchContext ? <SelectField label="Batch *" name="batch_id" required defaultValue={batchContext.defaultBatchId} options={batchContext.batches.map((b) => ({ value: b.id, label: b.label }))} /> : null}
       <p className="small">{PASSWORD_RULE}</p>
@@ -1253,7 +1251,7 @@ function BulkEmployees({ onBack, onClose, batchContext }: { onBack: () => void; 
             />
           ) : null}
           <p className="small">
-            {batchContext ? `Every row's Department must be ${batchContext.department.name} (${batchContext.department.code}): only that department can join ${batchContext.inductionName}. ` : null}
+            {batchContext ? `Rows of any department can join ${batchContext.inductionName}; each employee keeps the department in their row. ` : null}
             Columns: {EMPLOYEE_COLUMNS.join(", ")}. Departments must already exist and be active (code or exact name). Dates of joining are read day first: 19 Nov 2026, 19/11/2026, 19-11-2026, 2026-11-19 or 19112026 (Excel date cells work too). Keep employee numbers as text so leading zeros stay.
           </p>
           <div className="row wrap">

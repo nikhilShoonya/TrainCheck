@@ -1,12 +1,14 @@
 "use client";
 
-/* The employee's induction (owner decision of 27 Nov 2026): required straight after sign-in, then the Induction
-   Feedback Form (with acknowledgement and e-signature), then the workspace. The assessment and form are the assigned
-   induction's own. Reuses the secure start, the exam screen and the result styling; the feedback form is the
-   induction-only InductionFeedbackForm (Training keeps its FeedbackDialog). */
+/* The employee's inductions (owner decision of 27 Nov 2026; several per employee since 1 Dec 2026): each assigned
+   induction is required straight after sign-in, its assessment then its Induction Feedback Form (with acknowledgement
+   and e-signature), one induction at a time in the server's order; the workspace opens after all of them. Each
+   assessment and form is that induction's own, and every request names the induction assignment it is for. Reuses
+   the secure start, the exam screen and the result styling; the feedback form is the induction-only
+   InductionFeedbackForm (Training keeps its FeedbackDialog). */
 
-import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { Icon } from "@/components/icons";
 import { FocusShell } from "@/components/shell/AppShell";
 import { HOME, landingPath } from "@/components/shell/nav";
@@ -19,9 +21,9 @@ import { browserStorage, clearPendingAnswers, countUnconfirmedAnswers } from "@/
 import type { AttemptView, InductionFeedbackView, InductionResult, MyInduction } from "@/lib/types";
 import { dateTime, duration, firstName, greeting } from "@/lib/utils";
 import { InductionFeedbackForm } from "./InductionFeedbackForm";
-import { minutes, STATUS_LABEL } from "./inductionView";
+import { assessmentLabel, INDUCTION_GATE, inductionResultHref, minutes, pendingNote, remainingInductions, STATUS_LABEL } from "./inductionView";
 
-const EXAM_PATHS = { api: "/me/induction/attempts", result: "/induction/result" };
+const ATTEMPTS_API = "/me/induction/attempts";
 const REASONS: Record<string, string> = { MANUAL: "Submitted by you", TIME_EXPIRED: "Submitted automatically when time ran out", VIOLATION_LIMIT: "Submitted automatically after security violations" };
 
 /* ---------- /induction: the required assessment ---------- */
@@ -34,6 +36,8 @@ export function InductionGate() {
   const [running, setRunning] = useState<AttemptView | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const mine = state.data;
+  // The exam returns to this induction's own result page, where its feedback follows.
+  const examPaths = useMemo(() => ({ api: ATTEMPTS_API, result: inductionResultHref(mine?.assignment_id) }), [mine?.assignment_id]);
 
   useEffect(() => {
     if (!ready) return;
@@ -49,19 +53,19 @@ export function InductionGate() {
     if (!activeId || secure) return;
     let current = true;
     api
-      .get<AttemptView>(`${EXAM_PATHS.api}/${activeId}`)
+      .get<AttemptView>(`${ATTEMPTS_API}/${activeId}`)
       .then((attempt) => {
         if (!current) return;
         if (attempt.status === "IN_PROGRESS") {
           setRunning(attempt);
           setSecure(true);
-        } else router.replace(EXAM_PATHS.result);
+        } else router.replace(examPaths.result);
       })
       .catch((e) => current && setError(e as ApiError));
     return () => {
       current = false;
     };
-  }, [activeId, secure, router]);
+  }, [activeId, secure, router, examPaths.result]);
 
   if (!ready || !user || !access || state.loading && !mine) return <Loading label="Checking your induction…" />;
   if (state.error) {
@@ -73,6 +77,8 @@ export function InductionGate() {
   }
   if (!mine?.assigned || !mine.induction) return <Loading label="Opening your workspace…" />;
   const facts = mine.facts;
+  const assignmentId = mine.assignment_id;
+  const note = pendingNote(mine.pending, mine.induction.name, remainingInductions(mine.inductions, assignmentId));
 
   if (secure && facts) {
     return (
@@ -89,13 +95,13 @@ export function InductionGate() {
           ["target", "Pass mark", `${facts.pass_mark_percent}% or higher`],
           ["refresh", "Attempt", "1 of 1"],
         ]}
-        start={() => api.post<AttemptView>("/me/induction/attempt", { instructions_acknowledged: true })}
+        start={() => api.post<AttemptView>("/me/induction/attempt", { instructions_acknowledged: true, assignment_id: assignmentId })}
         onStartFailed={(e) => {
           setError(e);
           setSecure(false);
           void state.reload();
         }}
-        examPaths={EXAM_PATHS}
+        examPaths={examPaths}
       />
     );
   }
@@ -111,7 +117,12 @@ export function InductionGate() {
           {greeting()}, {firstName(user.full_name)}.
         </h1>
         <p className="lead">Your induction assessment is required.</p>
-        <p>Complete the induction assessment and the short induction feedback form before opening your TrainCheck workspace. You take the assessment once.</p>
+        <p>Complete the induction assessment and the short induction feedback form before opening your TrainCheck workspace. You take each induction assessment once.</p>
+        {note ? (
+          <div className="notice left" role="status">
+            {note}
+          </div>
+        ) : null}
         {error ? <ErrorPanel error={error} /> : null}
         <div className="gate-training">
           <span className="eyebrow">{mine.batch_label?.toUpperCase()}</span>
@@ -144,26 +155,41 @@ export function InductionGate() {
   );
 }
 
-/* ---------- /induction/result: result, then the required feedback ---------- */
+/* ---------- /induction/result[?assignment=]: one induction's result, then its required feedback ---------- */
 
 export function InductionResultPage() {
+  return (
+    <Suspense fallback={<Loading label="Loading your induction result…" />}>
+      <InductionResultInner />
+    </Suspense>
+  );
+}
+
+function InductionResultInner() {
   const router = useRouter();
+  const params = useSearchParams();
   const { user, ready } = useSession();
   const toast = useToast();
-  const mine = useApi<MyInduction>("/me/induction");
+  // The induction in the address; without one, the induction whose feedback is owed now.
+  const asked = params.get("assignment");
+  const mine = useApi<MyInduction>(asked ? `/me/induction?assignment_id=${encodeURIComponent(asked)}` : "/me/induction");
+  const assignmentId = mine.data?.assignment_id ?? null;
   const attemptId = mine.data?.attempt?.status && mine.data.attempt.status !== "IN_PROGRESS" ? mine.data.attempt.id : null;
-  const result = useApi<InductionResult>(attemptId ? `${EXAM_PATHS.api}/${attemptId}/result` : null);
-  const feedbackState = useApi<InductionFeedbackView>(attemptId ? "/me/induction/feedback" : null);
+  const result = useApi<InductionResult>(attemptId ? `${ATTEMPTS_API}/${attemptId}/result` : null);
+  const feedbackState = useApi<InductionFeedbackView>(attemptId && assignmentId ? `/me/induction/feedback?assignment_id=${encodeURIComponent(assignmentId)}` : null);
   const [saved, setSaved] = useState<InductionFeedbackView | null>(null);
   const [open, setOpen] = useState(false);
   const [autoOpened, setAutoOpened] = useState(false);
   const feedback = saved ?? feedbackState.data;
   const required = Boolean(feedback?.required) && !saved;
+  // After this induction's feedback, the next required induction (if any) comes straight after.
+  const after = saved?.access_state;
+  const next = after && (after.access_status === "INDUCTION_REQUIRED" || after.access_status === "INDUCTION_FEEDBACK_REQUIRED") ? (after.induction ?? null) : null;
 
   useEffect(() => {
     if (!ready) return;
     if (!user) router.replace("/login");
-    else if (mine.data && (!mine.data.assigned || !mine.data.attempt || mine.data.attempt.status === "IN_PROGRESS")) router.replace(mine.data.assigned ? "/induction" : HOME[user.primary_role]);
+    else if (mine.data && (!mine.data.assigned || !mine.data.attempt || mine.data.attempt.status === "IN_PROGRESS")) router.replace(mine.data.assigned ? INDUCTION_GATE : HOME[user.primary_role]);
   }, [ready, user, mine.data, router]);
 
   useEffect(() => {
@@ -188,8 +214,9 @@ export function InductionResultPage() {
       setOpen(true);
       return;
     }
-    // A full load, so the session re-reads the gate decision instead of acting on the one from before.
-    window.location.assign(user ? HOME[user.primary_role] : "/login");
+    // A full load, so the session re-reads the gate decision instead of acting on the one from before: the next
+    // induction when one is required, otherwise the workspace.
+    window.location.assign(!user ? "/login" : after ? landingPath(user, after) : HOME[user.primary_role]);
   };
 
   if (mine.error || result.error) {
@@ -225,8 +252,14 @@ export function InductionResultPage() {
           </strong>
         </div>
         <Badge status={r.result_status ?? "PENDING"} />
-        <h1 tabIndex={-1}>{completed ? "Induction completed." : "One last step: share your feedback."}</h1>
-        <p>{completed ? "Your assessment and feedback are saved." : "Your assessment is saved. Complete the induction feedback form to finish your induction and open your workspace."}</p>
+        <h1 tabIndex={-1}>{completed ? `${r.induction_name} completed.` : "One last step: share your feedback."}</h1>
+        <p>
+          {completed
+            ? next
+              ? `Your ${r.induction_name} assessment and feedback are saved. Next: ${next.induction_name}.`
+              : "Your assessment and feedback are saved."
+            : `Your assessment is saved. Complete the ${r.induction_name} feedback form to finish this induction.`}
+        </p>
         {r.attempt_status === "TIMED_OUT" ? <div className="notice">Time expired. Your saved answers were submitted automatically.</div> : null}
         {unconfirmed ? (
           <div className="notice danger left" role="alert">
@@ -302,7 +335,7 @@ export function InductionResultPage() {
           </div>
         ) : null}
         <Btn kind="wide" onClick={proceed}>
-          {required ? "Give feedback to continue" : "Continue to my workspace"} <Icon name="arrow" />
+          {required ? "Give feedback to continue" : next ? `Continue to ${next.induction_name}` : "Continue to my workspace"} <Icon name="arrow" />
         </Btn>
       </div>
       {open && required && feedback ? (
@@ -312,7 +345,8 @@ export function InductionResultPage() {
           onSubmitted={(view) => {
             setSaved(view);
             setOpen(false);
-            toast("Thank you. Your induction is complete.");
+            const upcoming = view.access_state?.access_status.startsWith("INDUCTION_") ? view.access_state.induction : null;
+            toast(upcoming ? `Thank you. ${r.induction_name} is complete. Next: ${upcoming.induction_name}.` : `Thank you. ${r.induction_name} is complete.`);
           }}
         />
       ) : null}
@@ -320,44 +354,53 @@ export function InductionResultPage() {
   );
 }
 
-/* ---------- /employee/induction: the employee's own induction page in the workspace ---------- */
+/* ---------- /employee/induction: the employee's own inductions in the workspace ---------- */
 
 export function MyInductionPage() {
   const state = useApi<MyInduction>("/me/induction");
   return (
     <>
-      <PageTitle eyebrow="MY LEARNING" title="Induction" description="Your new-joiner induction: one assessment and one feedback form, taken once." />
+      <PageTitle eyebrow="MY LEARNING" title="Induction" description="Your inductions. Each has its own assessment and feedback form, taken once." />
       <Loaded state={state}>
         {(m) =>
-          !m.assigned || !m.induction ? (
+          !m.assigned || !m.inductions?.length ? (
             <div className="panel">
               <p>No induction is assigned to you.</p>
             </div>
           ) : (
-            <section className="panel" aria-labelledby="my-induction">
-              <span className="eyebrow">{m.batch_label}</span>
-              <h2 id="my-induction">{m.induction.name}</h2>
-              <p>{m.induction.description ?? ""}</p>
-              <Metrics
-                items={[
-                  ["Induction status", m.status ? STATUS_LABEL[m.status] : "—", m.completed_at ? `Completed ${dateTime(m.completed_at)}` : "Assessment, then feedback"],
-                  ["Assessment", m.attempt ? (m.attempt.result_status === "PASSED" ? "Passed" : m.attempt.result_status === "NOT_PASSED" ? "Not passed" : "In progress") : "Not started", m.attempt?.submitted_at ? `Submitted ${dateTime(m.attempt.submitted_at)}` : "Taken once"],
-                  ["Feedback", m.status === "COMPLETED" ? "Submitted" : "Pending", "Induction feedback form"],
-                ]}
-              />
-              {!m.ready && !m.attempt ? <div className="notice left">Your induction assessment is not ready yet. L&amp;D has been notified; you will be asked to take it when it is.</div> : null}
-              <div className="row wrap">
-                {m.attempt && m.attempt.status !== "IN_PROGRESS" ? (
-                  <BtnLink href="/induction/result" kind="primary">
-                    View my induction result <Icon name="arrow" />
-                  </BtnLink>
-                ) : m.ready ? (
-                  <BtnLink href="/induction" kind="primary">
-                    {m.attempt ? "Resume induction assessment" : "Start induction assessment"} <Icon name="arrow" />
-                  </BtnLink>
-                ) : null}
-              </div>
-            </section>
+            <>
+              {m.inductions.map((item) => {
+                const current = item.assignment_id === m.assignment_id;
+                const finished = Boolean(item.attempt && item.attempt.status !== "IN_PROGRESS");
+                return (
+                  <section className="panel" aria-labelledby={`my-induction-${item.assignment_id}`} key={item.assignment_id}>
+                    <span className="eyebrow">{item.batch_label}</span>
+                    <h2 id={`my-induction-${item.assignment_id}`}>{item.induction.name}</h2>
+                    <p>{item.induction.description ?? ""}</p>
+                    <Metrics
+                      items={[
+                        ["Induction status", STATUS_LABEL[item.status], item.completed_at ? `Completed ${dateTime(item.completed_at)}` : "Assessment, then feedback"],
+                        ["Assessment", assessmentLabel(item.attempt), item.attempt?.submitted_at ? `Submitted ${dateTime(item.attempt.submitted_at)}` : "Taken once"],
+                        ["Feedback", item.status === "COMPLETED" ? "Submitted" : "Pending", "Induction feedback form"],
+                      ]}
+                    />
+                    {current && !m.ready && !item.attempt ? <div className="notice left">This induction assessment is not ready yet. L&amp;D has been notified; you will be asked to take it when it is.</div> : null}
+                    {!current && !item.attempt ? <p className="small">You will be asked to take this induction after the one before it, once L&amp;D has set it up.</p> : null}
+                    <div className="row wrap">
+                      {finished ? (
+                        <BtnLink href={inductionResultHref(item.assignment_id)} kind="primary">
+                          View result<span className="sr-only"> for {item.induction.name}</span> <Icon name="arrow" />
+                        </BtnLink>
+                      ) : current && m.ready ? (
+                        <BtnLink href={INDUCTION_GATE} kind="primary">
+                          {item.attempt ? "Resume induction assessment" : "Start induction assessment"} <Icon name="arrow" />
+                        </BtnLink>
+                      ) : null}
+                    </div>
+                  </section>
+                );
+              })}
+            </>
           )
         }
       </Loaded>

@@ -64,7 +64,8 @@ export function InductionFeedbackForm<V = unknown>({ view, onClose, onSubmitted,
     setBusy(true);
     setError("");
     try {
-      const saved = await api.post<V>("/me/induction/feedback", { ratings, comment: comment.trim() || null, acknowledged: true, signature_name: signature });
+      // The induction this form belongs to: an employee can have several, each with its own feedback.
+      const saved = await api.post<V>("/me/induction/feedback", { ...(view.assignment_id ? { assignment_id: view.assignment_id } : {}), ratings, comment: comment.trim() || null, acknowledged: true, signature_name: signature });
       onSubmitted(saved);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "Your feedback could not be sent. Please try again.");

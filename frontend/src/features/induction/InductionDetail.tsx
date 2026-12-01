@@ -116,7 +116,7 @@ function Detail({ id }: { id: string }) {
             {i.name} {archived ? <Badge status="ARCHIVED" /> : null}
           </>
         }
-        description={`Manage batches, employee assignments and records for ${i.name}. For the ${i.department.name} department${i.trainer ? ` · Trainer: ${i.trainer.name}` : ""}.`}
+        description={`Manage batches, employee assignments and records for ${i.name}. Open to employees of every department${i.trainer ? ` · Trainer: ${i.trainer.name}` : ""}.`}
         action={
           <div className="induction-actions">
             <Btn onClick={() => setDialog("edit")}>Edit details</Btn>
@@ -167,7 +167,7 @@ function Detail({ id }: { id: string }) {
       {dialog === "employee" && batches.data ? (
         <AddEmployeeDialog
           onClose={() => setDialog(null)}
-          batchContext={{ inductionId: i.id, inductionName: i.name, department: i.department, batches: batches.data.map((b) => ({ id: b.id, label: b.label })), defaultBatchId: params.get("batch") ?? undefined, onAdded: refresh }}
+          batchContext={{ inductionId: i.id, inductionName: i.name, batches: batches.data.map((b) => ({ id: b.id, label: b.label })), defaultBatchId: params.get("batch") ?? undefined, onAdded: refresh }}
         />
       ) : null}
       {dialog === "assign" && batches.data ? (
@@ -244,7 +244,7 @@ function BatchesTab({ batches, onView, onAssign, archived }: { batches: ReturnTy
                       <progress max={Math.max(1, b.assigned)} value={b.completed} aria-label={`${b.completed} of ${b.assigned} employees completed`} />
                     </div>
                     <small className="completion-note">
-                      {b.members} member{b.members === 1 ? "" : "s"}{b.members > b.assigned ? ` · ${b.members - b.assigned} not assigned yet` : ""}. Assessment and feedback are recorded once per employee.
+                      {b.members} member{b.members === 1 ? "" : "s"}{b.members > b.assigned ? ` · ${b.members - b.assigned} not assigned yet` : ""}. Assessment and feedback are recorded once per employee in this induction.
                     </small>
                     <div className="row wrap training-card-foot">
                       <Btn kind="primary" onClick={() => onView(b.id)}>
@@ -335,7 +335,7 @@ function AssignDialog({ induction, batches, initialBatch, onClose, onSaved }: { 
         options={batches.map((b) => ({ value: b.id, label: b.label }))}
       />
       <p className="small">
-        Audience: {induction.department.name} department only. Each employee takes the induction assessment once across every induction; employees already assigned anywhere are shown below and cannot be assigned again.
+        Audience: active employees of every department. Each employee takes this induction&apos;s assessment once; employees already assigned to {induction.name} are shown below and cannot be assigned again. Assignments to other inductions do not affect this one.
       </p>
       <label className="checkline">
         <input type="checkbox" checked={wholeBatch} onChange={(e) => setWholeBatch(e.target.checked)} /> Assign all current unassigned members of this batch ({members.length})
@@ -355,7 +355,8 @@ function AssignDialog({ induction, batches, initialBatch, onClose, onSaved }: { 
             </span>
           </div>
           {people.error ? <ErrorPanel error={people.error} retry={people.reload} /> : null}
-          <div className="checkbox-list">
+          {/* Five rows are shown; the rest scroll inside this box, so the dialog's actions stay in reach. */}
+          <div className="checkbox-list induction-assign-list" role="group" aria-label="Employees to assign">
             {shown.map((p) => (
               <label key={p.id}>
                 <input type="checkbox" checked={chosen.has(p.id)} onChange={() => setChosen((c) => toggleOne(c, p.id))} /> {p.full_name} · {p.employee_code}
@@ -363,7 +364,7 @@ function AssignDialog({ induction, batches, initialBatch, onClose, onSaved }: { 
               </label>
             ))}
           </div>
-          {people.data && !shown.length ? <p className="small">{eligible.length ? "No eligible employee matches." : `No eligible ${induction.department.name} employee is left to assign.`}</p> : null}
+          {people.data && !shown.length ? <p className="small">{eligible.length ? "No eligible employee matches." : `No eligible employee is left to assign to ${induction.name}.`}</p> : null}
         </fieldset>
       )}
       {blocked.length ? (
@@ -378,7 +379,7 @@ function AssignDialog({ induction, batches, initialBatch, onClose, onSaved }: { 
           </ul>
         </details>
       ) : null}
-      <p className="small">Assigning does not repeat anyone: existing induction records are kept, and completed employees cannot receive another assessment.</p>
+      <p className="small">Assigning does not repeat anyone: existing records of this induction are kept, and employees who completed it cannot receive its assessment again.</p>
     </DialogForm>
   );
 }
@@ -445,9 +446,11 @@ function EmployeesTab({ id, batches, initialBatch, archived, onChanged }: { id: 
                   </div>,
                   m.department ?? "—",
                   m.batch.label,
-                  m.elsewhere ? (
-                    <span key="s" className="small">
-                      Assigned under {m.elsewhere.induction_name} · {m.elsewhere.batch_label}
+                  m.assigned_batch ? (
+                    <span key="s">
+                      <StatusBadge status={m.status} />
+                      <br />
+                      <small>Assigned in {m.assigned_batch.label}</small>
                     </span>
                   ) : (
                     <StatusBadge key="s" status={m.status} />
@@ -487,7 +490,7 @@ const REMOVED_MESSAGE: Record<InductionMemberRemoval["outcome"], string> = {
 
 /** What removing this member does, from the status shown in the list. The server decides again on submit. */
 function removalEffect(m: InductionMember): { text: string; warn?: boolean } {
-  if (m.elsewhere) return { text: `Their induction under ${m.elsewhere.induction_name} · ${m.elsewhere.batch_label} is not affected.` };
+  // Only this induction is affected: the employee's other inductions never change here.
   switch (m.status) {
     case "NOT_ASSIGNED":
       return { text: "They have not been assigned the induction assessment, so nothing else changes." };
