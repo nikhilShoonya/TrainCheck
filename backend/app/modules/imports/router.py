@@ -65,7 +65,9 @@ def job_view(job: ImportJob, with_rows: bool = True, db: Session | None = None) 
     }
     if with_rows:
         data["trainings"] = resolved_trainings(db, job) if db is not None else []
-        data["rows"] = [{"row": r.row_number, "record": r.record_label, "status": r.row_status, "errors": r.errors} for r in job.rows]
+        data["rows"] = [{"row": r.row_number, "record": r.record_label, "status": r.row_status, "errors": r.errors, **row_department(job, r)} for r in job.rows]
+        # Department-wise trainings need a department on every question; the page explains the rule.
+        data["department_wise"] = bool(job.training is not None and job.training.department_wise_questions)
         # Notes on accepted rows. Before commit they say what will happen; after commit, what did.
         accepted = [r for r in job.rows if r.row_status in ("VALID", "IMPORTED")]
         data["assessments_not_scheduled"] = sum(1 for r in accepted if any(e["field"] == "assessment" for e in r.errors))
@@ -80,6 +82,15 @@ def job_view(job: ImportJob, with_rows: bool = True, db: Session | None = None) 
 
 
 ROW_STATUSES = ("VALID", "IMPORTED", "DUPLICATE", "CONFLICT", "INVALID")
+
+
+def row_department(job: ImportJob, row) -> dict:
+    """The department a question row goes to: a named department, or None with legacy True for a question without
+    one (used only while the training is not department-wise). Rows that will not be imported show nothing."""
+    if job.import_type != ImportType.QUESTIONS or row.row_status not in ("VALID", "IMPORTED") or not row.payload:
+        return {}
+    name = row.payload.get("department_name")
+    return {"department": name, "department_code": row.payload.get("department_code"), "legacy": not row.payload.get("department_id")}
 
 
 @router.get("")
@@ -196,9 +207,10 @@ def commit(job_id: uuid.UUID, body: CommitIn | None = Body(default=None), user: 
         service.check_commit_selection(job, body.training_id, body.test_type)
     service.commit_job(db, job, user.id)
     record_audit(db, user.id, "IMPORT_COMMITTED", "import_job", job.id, after={"imported": job.accepted_rows, "rejected": job.rejected_rows, "training": job.training.training_code if job.training else None, "test_type": job.test_type})
+    recheck = service.recheck_scheduling(db, job, user.id)
     db.commit()
     db.refresh(job)
-    return ok(job_view(job, db=db))
+    return ok({**job_view(job, db=db), "scheduling_recheck": recheck})
 
 
 @router.post("/{job_id}/cancel")

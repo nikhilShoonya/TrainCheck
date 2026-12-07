@@ -227,6 +227,9 @@ class Training(Base, Timestamped):
     refresher_text: Mapped[str | None] = mapped_column(Text)
     refresher_url: Mapped[str | None] = mapped_column(String(500))
     pretest_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    # When on, each employee's pre-test, post-test and retakes draw only questions of the employee's own department
+    # (never another department's, never questions without a department). Off for trainings created before it existed.
+    department_wise_questions: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     behaviour_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     followup_days: Mapped[list[int]] = mapped_column(JSON, default=lambda: [30])  # Only a 30-day follow-up exists.
     item_minimum_sample: Mapped[int] = mapped_column(Integer, default=10)

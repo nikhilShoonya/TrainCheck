@@ -11,13 +11,21 @@ from app.core.responses import ok
 from app.core.routing import ReleasingRoute
 from app.models import AssessmentConfig, Employee, Enrolment, ImportJob, Training
 from app.modules.assessment.scheduling import load_calendar
-from app.modules.assessment.service import PoolData, pool_problem
+from app.modules.assessment.service import PoolData, pool_problem, training_pool_report
 from app.modules.organisation.people import is_learner
 from app.modules.reports.data import assessment_completion, assessment_completion_by_department, departments_summary, load_rows, monthly_trend, summary
 
 router = APIRouter(route_class=ReleasingRoute, tags=["Administration"])
 SEARCH_LIMIT = 20
 LIKE_ESCAPE = "!"
+
+
+def setup_problem(db: Session, training: Training, config: AssessmentConfig, pools: PoolData) -> bool:
+    """Whether the training's post-test pool needs L&D's attention: for a department-wise training, any relevant
+    department whose own pool is short."""
+    if training.department_wise_questions:
+        return not training_pool_report(db, training, config.question_count, config.difficulty_mix, pools, assessment_type=config.assessment_type)["ready"]
+    return pool_problem(db, config, pools) is not None
 
 
 @router.get("/admin/dashboard")
@@ -36,7 +44,7 @@ def admin_dashboard(_: CurrentUser = Depends(require_admin), db: Session = Depen
     pools = PoolData(db, ids)
     for t in trainings:
         config = configs.get(t.id)
-        if t.status in (TrainingStatus.DRAFT, TrainingStatus.ACTIVE) and (t.status == TrainingStatus.DRAFT or config is None or pool_problem(db, config, pools)):
+        if t.status in (TrainingStatus.DRAFT, TrainingStatus.ACTIVE) and (t.status == TrainingStatus.DRAFT or config is None or setup_problem(db, t, config, pools)):
             needs_setup += 1
         group = groups.get(t.id, [])
         recent.append({"id": str(t.id), "title": t.title, "status": t.status, "enrolled": len(group), "pass_rate": summary(group)["pass_rate"]})

@@ -365,6 +365,8 @@ export interface TrainingAdmin {
   functions: Named[];
   competencies: Named[];
   pretest_enabled: boolean;
+  /** Each employee's assessments draw only their own department's questions. Off for existing trainings. */
+  department_wise_questions?: boolean;
   behaviour_enabled: boolean;
   followup_days: number[];
   item_minimum_sample: number;

@@ -4,6 +4,7 @@ The browser never decides eligibility, time, marks or pass/fail.
 """
 import random
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from fractions import Fraction
@@ -63,16 +64,55 @@ def link_serves_clause(assessment_type: str):
     return or_(QuestionTrainingTag.test_type.is_(None), QuestionTrainingTag.test_type == assessment_type)
 
 
-def eligible_questions(db: Session, training_id: uuid.UUID, assessment_type: str) -> list[Question]:
-    """Active questions this training's pre-test or post-test may draw. Never another test type's questions."""
-    return list(
-        db.scalars(
-            select(Question)
-            .join(QuestionTrainingTag, QuestionTrainingTag.question_id == Question.id)
-            .options(selectinload(Question.options), selectinload(Question.competency))
-            .where(QuestionTrainingTag.training_id == training_id, link_serves_clause(assessment_type), Question.status == QuestionStatus.ACTIVE)
-        )
+@dataclass(frozen=True)
+class DepartmentScope:
+    """The department pool one employee draws from in a department-wise training.
+
+    department_id None means the employee has no department recorded: their pool is empty, never another department's
+    and never the questions without a department. Legacy (non-department-wise) trainings use no scope at all (None).
+    """
+
+    department_id: uuid.UUID | None
+    name: str | None = None
+
+    @property
+    def key(self) -> str:
+        return str(self.department_id) if self.department_id else "NONE"
+
+    @property
+    def label(self) -> str:
+        return self.name or "Employees without a department"
+
+    def serves(self, question: Question) -> bool:
+        return self.department_id is not None and question.department_id == self.department_id
+
+
+def employee_scope(training, employee) -> DepartmentScope | None:
+    """The employee's pool scope for this training, read now: None for a training that is not department-wise."""
+    if not training.department_wise_questions:
+        return None
+    department = employee.department
+    return DepartmentScope(employee.department_id, department.name if department else None)
+
+
+def scope_cache_key(scope: DepartmentScope | None) -> str:
+    return scope.key if scope is not None else "ALL"
+
+
+def eligible_questions(db: Session, training_id: uuid.UUID, assessment_type: str, scope: DepartmentScope | None = None) -> list[Question]:
+    """Active questions this training's pre-test or post-test may draw. Never another test type's questions.
+    With a department scope, only that department's questions: never another department's, never ones without one."""
+    query = (
+        select(Question)
+        .join(QuestionTrainingTag, QuestionTrainingTag.question_id == Question.id)
+        .options(selectinload(Question.options), selectinload(Question.competency))
+        .where(QuestionTrainingTag.training_id == training_id, link_serves_clause(assessment_type), Question.status == QuestionStatus.ACTIVE)
     )
+    if scope is not None:
+        if scope.department_id is None:
+            return []
+        query = query.where(Question.department_id == scope.department_id)
+    return list(db.scalars(query))
 
 
 def answer_keys(db: Session, question_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
@@ -116,18 +156,21 @@ class PoolData:
         self.keys = answer_keys(db, list(active)) if active else {}
 
 
-def pool_report(db: Session, training_id: uuid.UUID, question_count: int | None = None, difficulty_mix: dict[str, int] | None = None, pools: PoolData | None = None, *, assessment_type: str) -> dict:
+def pool_report(db: Session, training_id: uuid.UUID, question_count: int | None = None, difficulty_mix: dict[str, int] | None = None, pools: PoolData | None = None, *, assessment_type: str, scope: DepartmentScope | None = None) -> dict:
     """Describes one test's question pool for a training and, given a configuration, whether it can run (BR §7, §20.4).
 
     Eligible means: linked to this training for this test type (or by an unclassified legacy link), Active, has
     an answer key and has at least two options. The same rule decides what start_attempt may draw, so this report
     and the engine always agree. Questions linked only for the other test type are reported, never counted.
     `pools` supplies already-loaded data for list pages; the result is identical.
+    `scope` (department-wise trainings) narrows the pool to one department's questions, exactly as start_attempt does.
     """
     if pools is not None and training_id in pools.links:
         links, keys = pools.links[training_id], pools.keys
     else:
         links, keys = _links(db, [training_id])[training_id], None
+    if scope is not None:
+        links = [(q, test_type) for q, test_type in links if scope.serves(q)]
     linked = [q for q, test_type in links if link_serves(test_type, assessment_type)]
     unclassified = {q.id for q, test_type in links if test_type is None}
     other_test_type = sum(1 for _, test_type in links if not link_serves(test_type, assessment_type))
@@ -163,6 +206,9 @@ def pool_report(db: Session, training_id: uuid.UUID, question_count: int | None 
         "difficulty_shortfalls": [],
         "reason": None,
         "ready": None,
+        "department_wise": scope is not None,
+        "department_id": str(scope.department_id) if scope is not None and scope.department_id else None,
+        "department_name": scope.label if scope is not None else None,
     }
     if question_count is None:
         return report
@@ -170,6 +216,8 @@ def pool_report(db: Session, training_id: uuid.UUID, question_count: int | None 
     report["required"] = question_count
     report["shortfall"] = max(0, question_count - len(eligible))
     reasons = []
+    if scope is not None and scope.department_id is None:
+        reasons.append("NO_DEPARTMENT")
     if report["shortfall"]:
         reasons.append("INSUFFICIENT_POOL")
     if difficulty_mix:
@@ -192,30 +240,150 @@ def pool_message(report: dict, training_title: str) -> str:
     """A plain-language explanation for L&D of why a configuration cannot be saved or activated."""
     if report.get("reason") == "NOT_CONFIGURED":
         return f"{training_title} has no assessment configuration yet. Open Assessment Configuration and save one first."
+    if report.get("departments") is not None:  # A department-wise training's summary: one sentence per short department.
+        short = [d for d in report["departments"] if d.get("ready") is False]
+        mix = [f"The difficulty counts total {report['mix_total']}, but questions per attempt is {report['required']}."] if "MIX_TOTAL" in report.get("reasons", []) else []
+        return " ".join(mix + [pool_message(d, training_title) for d in short]) or "Every department's question pool satisfies this configuration."
     parts = []
     eligible, required = report["eligible"], report["required"]
     test = TEST_TYPE_LABEL.get(report.get("assessment_type"), "assessment")
+    reasons = report.get("reasons", [])
+    if "NO_DEPARTMENT" in reasons:
+        return (
+            f"{training_title} uses department-wise questions, but no department is recorded for this employee, so no {test} "
+            "questions can be drawn. Record the employee's department in Employee Assignments."
+        )
+    department = report.get("department_name") if report.get("department_wise") else None
+    owner = f"{training_title} has" if department is None else f"{department} has"
+    where = "" if department is None else f" for {training_title}"
     noun = f"{test} question" if eligible == 1 else f"{test} questions"
-    if "INSUFFICIENT_POOL" in report.get("reasons", []):
+    if "INSUFFICIENT_POOL" in reasons:
         if eligible == 0:
-            parts.append(f"{training_title} has no eligible active {test} questions. Add or import {test} questions for this training.")
+            parts.append(f"{owner} no eligible active {test} questions{where}. Add or import {department + ' ' if department else ''}{test} questions for this training.")
         else:
-            parts.append(f"{training_title} has {eligible} eligible active {noun}, but the {test} requires {required}. Add {report['shortfall']} more or reduce questions per attempt to {eligible}.")
-    if "MIX_TOTAL" in report.get("reasons", []):
+            parts.append(f"{owner} {eligible} eligible active {noun}{where}, but the {test} requires {required}. Add {report['shortfall']} more{' ' + department + ' questions' if department else ''} or reduce questions per attempt to {eligible}.")
+    if "MIX_TOTAL" in reasons:
         parts.append(f"The difficulty counts total {report['mix_total']}, but questions per attempt is {required}.")
     for gap in report.get("difficulty_shortfalls", []):
-        parts.append(f"{gap['difficulty'].title()}: {gap['available']} available, {gap['required']} required.")
+        prefix = f"{department} " if department else ""
+        parts.append(f"{prefix}{gap['difficulty'].title()}: {gap['available']} available, {gap['required']} required.")
     return " ".join(parts) or "The active question pool cannot satisfy this configuration."
 
 
-def pool_problem(db: Session, config: AssessmentConfig, pools: "PoolData | None" = None) -> dict | None:
-    """Explains why a configuration cannot run, or returns None when it can (BR §20.4)."""
-    report = pool_report(db, config.training_id, config.question_count, config.difficulty_mix, pools, assessment_type=config.assessment_type)
+def pool_problem(db: Session, config: AssessmentConfig, pools: "PoolData | None" = None, scope: DepartmentScope | None = None) -> dict | None:
+    """Explains why a configuration cannot run (for one department's employees, given a scope), or returns None when
+    it can (BR §20.4)."""
+    report = pool_report(db, config.training_id, config.question_count, config.difficulty_mix, pools, assessment_type=config.assessment_type, scope=scope)
     return None if report["ready"] else report
 
 
-def _select_questions(db: Session, config: AssessmentConfig, keys: dict[uuid.UUID, list[str]], rng: random.Random) -> list[Question]:
-    pool = [q for q in eligible_questions(db, config.training_id, config.assessment_type) if keys.get(q.id) and len(q.options) >= 2]
+GENERIC_UNAVAILABLE = "This assessment cannot start yet because its question pool is incomplete. L&D has been notified, and you can keep using TrainCheck until it is ready."
+UNAVAILABLE_TAIL = "L&D has been notified, and you can keep using TrainCheck until it is ready."
+
+
+def unavailable_message(report: dict | None) -> str:
+    """What the employee is told when their assessment cannot start. Department-wise pools name the department and
+    the gap; a legacy pool keeps the original wording."""
+    if not report or not report.get("department_wise"):
+        return GENERIC_UNAVAILABLE
+    reasons = report.get("reasons", [])
+    if "NO_DEPARTMENT" in reasons:
+        return f"This assessment cannot start yet because no department is recorded for you, and this training gives each department its own questions. {UNAVAILABLE_TAIL}"
+    department = report.get("department_name")
+    if "INSUFFICIENT_POOL" in reasons:
+        return f"This assessment cannot start yet because the {department} question pool has {report['eligible']} of the {report['required']} questions it needs. {UNAVAILABLE_TAIL}"
+    if report.get("difficulty_shortfalls"):
+        gaps = ", ".join(f"{g['available']} of {g['required']} {g['difficulty'].title()}" for g in report["difficulty_shortfalls"])
+        return f"This assessment cannot start yet because the {department} question pool does not have enough questions of each difficulty ({gaps}). {UNAVAILABLE_TAIL}"
+    return f"This assessment cannot start yet because the {department} question pool is incomplete. {UNAVAILABLE_TAIL}"
+
+
+def obligation_pool_problem(db: Session, obligation: AssessmentObligation, pools: "PoolData | None" = None) -> dict | None:
+    """pool_problem for one employee's assessment, in their department's pool when the training is department-wise."""
+    return pool_problem(db, obligation.config, pools, employee_scope(obligation.training, obligation.employee))
+
+
+# ---------- Department-wise trainings ----------
+
+def relevant_scopes(db: Session, training) -> list[DepartmentScope]:
+    """The department pools a department-wise training must be checked for: the departments of its assigned
+    (non-cancelled) employees, then the departments it targets, and "no department" when an assigned employee has none.
+    Name order, so reports are stable."""
+    from app.core.enums import EnrolmentStatus
+    from app.models import Department, Employee, Enrolment
+
+    rows = db.execute(
+        select(Employee.department_id, Department.name)
+        .join(Enrolment, Enrolment.employee_id == Employee.id)
+        .outerjoin(Department, Department.id == Employee.department_id)
+        .where(Enrolment.training_id == training.id, Enrolment.enrolment_status != EnrolmentStatus.CANCELLED)
+        .distinct()
+    ).all()
+    found: dict[uuid.UUID | None, str | None] = {department_id: name for department_id, name in rows}
+    for department in training.departments:
+        found.setdefault(department.id, department.name)
+    named = sorted(((i, n) for i, n in found.items() if i is not None), key=lambda item: ((item[1] or "").casefold(), str(item[0])))
+    scopes = [DepartmentScope(i, n) for i, n in named]
+    if None in found:
+        scopes.append(DepartmentScope(None))
+    return scopes
+
+
+def department_pools(db: Session, training, question_count: int | None, difficulty_mix: dict[str, int] | None, pools: "PoolData | None" = None, *, assessment_type: str) -> list[dict]:
+    return [pool_report(db, training.id, question_count, difficulty_mix, pools, assessment_type=assessment_type, scope=s) for s in relevant_scopes(db, training)]
+
+
+def training_pool_report(db: Session, training, question_count: int | None = None, difficulty_mix: dict[str, int] | None = None, pools: "PoolData | None" = None, *, assessment_type: str) -> dict:
+    """The pool report shown to L&D for a training. A department-wise training adds one report per relevant
+    department ("departments"); it is ready when every one of them is, and a short department is named. Its overall
+    counts cover only department-tagged questions, the ones it can ever draw. Scheduling and starting never use this
+    summary: each employee is checked against their own department's pool, so a ready department is never blocked by
+    a short one."""
+    if not training.department_wise_questions:
+        return pool_report(db, training.id, question_count, difficulty_mix, pools, assessment_type=assessment_type)
+    departments = department_pools(db, training, question_count, difficulty_mix, pools, assessment_type=assessment_type)
+    report = pool_report(db, training.id, None, difficulty_mix, pools, assessment_type=assessment_type)
+    if pools is not None and training.id in pools.links:
+        links = pools.links[training.id]
+    else:
+        links = _links(db, [training.id])[training.id]
+    tagged = {q.id for q, _ in links if q.department_id is not None}
+    untagged = sum(1 for q, test_type in links if q.department_id is None and link_serves(test_type, assessment_type) and q.status == QuestionStatus.ACTIVE)
+    report.update(
+        {
+            "department_wise": True,
+            "departments": departments,
+            # Active questions linked for this test that have no department: never drawn while the mode is on.
+            "without_department": untagged,
+            "eligible": sum(d["eligible"] for d in departments) if departments else 0,
+            "tagged_questions": len(tagged),
+            "suggested_question_count": min([SUGGESTED_QUESTIONS_PER_ATTEMPT, *[d["eligible"] for d in departments if d["department_id"]]]) if departments else SUGGESTED_QUESTIONS_PER_ATTEMPT,
+        }
+    )
+    if question_count is None:
+        return report
+    short = [d for d in departments if not d["ready"]]
+    mix_total = sum(difficulty_mix.values()) if difficulty_mix else None
+    reasons = ["MIX_TOTAL"] if mix_total is not None and mix_total != question_count else []
+    if short:
+        reasons.append("DEPARTMENT_POOL_INSUFFICIENT")
+    report.update(
+        {
+            "required": question_count,
+            "shortfall": max((d["shortfall"] or 0 for d in departments), default=0),
+            "mix_total": mix_total,
+            "short_departments": [d["department_name"] for d in short],
+            "ready_departments": [d["department_name"] for d in departments if d["ready"]],
+            "reason": reasons[0] if reasons else None,
+            "reasons": reasons,
+            "ready": not reasons,
+        }
+    )
+    return report
+
+
+def _select_questions(db: Session, config: AssessmentConfig, keys: dict[uuid.UUID, list[str]], rng: random.Random, scope: DepartmentScope | None = None) -> list[Question]:
+    pool = [q for q in eligible_questions(db, config.training_id, config.assessment_type, scope) if keys.get(q.id) and len(q.options) >= 2]
     if config.difficulty_mix:
         chosen: list[Question] = []
         for level in Difficulty:
@@ -296,11 +464,14 @@ def start_attempt(db: Session, obligation: AssessmentObligation, acknowledged: b
         raise conflict("ASSESSMENT_NOT_DUE", "This pre-test is not available.")
 
     config = obligation.config
-    problem = pool_problem(db, config)
+    # Department-wise trainings: the employee's department as it is now. A running attempt never reaches this point
+    # (it was returned above), so its saved questions stay as drawn even if the department changed since.
+    scope = employee_scope(obligation.training, obligation.employee)
+    problem = pool_problem(db, config, scope=scope)
     if problem:
-        # Never silently run a shorter or differently weighted assessment. An unavailable post-test
-        # does not block the gate, and L&D is alerted when the employee's access is checked.
-        raise ApiError(422, "QUESTION_POOL_INSUFFICIENT", "This assessment cannot start yet because its question pool is incomplete. L&D has been notified, and you can keep using TrainCheck until it is ready.", problem)
+        # Never silently run a shorter or differently weighted assessment, and never fill a department's pool from
+        # another department. An unavailable post-test does not block the gate, and L&D is alerted.
+        raise ApiError(422, "QUESTION_POOL_INSUFFICIENT", unavailable_message(problem), problem)
 
     if obligation.assessment_type == AssessmentType.POST_TEST:
         queue = _head_of_queue(db, obligation.employee_id, now)
@@ -313,8 +484,11 @@ def start_attempt(db: Session, obligation: AssessmentObligation, acknowledged: b
     if counted_attempts(obligation) >= config.max_attempts:
         raise conflict("MAX_ATTEMPTS_REACHED", "All attempts for this assessment have been used.")
 
-    questions_keys = answer_keys(db, [q.id for q in eligible_questions(db, config.training_id, config.assessment_type)])
-    chosen = _select_questions(db, config, questions_keys, rng)
+    questions_keys = answer_keys(db, [q.id for q in eligible_questions(db, config.training_id, config.assessment_type, scope)])
+    chosen = _select_questions(db, config, questions_keys, rng, scope)
+    snapshot = _config_snapshot(config)
+    if scope is not None:
+        snapshot.update({"department_wise_questions": True, "department_id": str(scope.department_id), "department_name": scope.name})
     attempt = AssessmentAttempt(
         obligation_id=obligation.id,
         employee_id=obligation.employee_id,
@@ -324,7 +498,7 @@ def start_attempt(db: Session, obligation: AssessmentObligation, acknowledged: b
         status=AttemptStatus.IN_PROGRESS,
         started_at=now,
         expires_at=now + timedelta(seconds=config.duration_seconds),
-        config_snapshot=_config_snapshot(config),
+        config_snapshot=snapshot,
         acknowledged_at=now,
     )
     db.add(attempt)

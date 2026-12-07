@@ -54,14 +54,26 @@ def finalise_expired_attempts(db: Session, employee_id: uuid.UUID, now: datetime
 
 
 def obligation_startable(db: Session, obligation: AssessmentObligation, cache: dict, pools=None) -> bool:
-    """Whether the obligation's own configuration can still draw a full assessment. Cached per config."""
-    from app.modules.assessment.service import pool_problem
+    """Whether the obligation's own configuration can still draw a full assessment. Cached per config and, for a
+    department-wise training, per department pool: one department's shortage never decides another's."""
+    from app.modules.assessment.service import employee_scope, pool_problem, scope_cache_key
 
     if obligation.status == ObligationStatus.IN_PROGRESS:
         return True  # The questions were drawn when the attempt started.
-    if obligation.config_id not in cache:
-        cache[obligation.config_id] = pool_problem(db, obligation.config, pools) is None
-    return cache[obligation.config_id]
+    scope = employee_scope(obligation.training, obligation.employee)
+    key = (obligation.config_id, scope_cache_key(scope))
+    if key not in cache:
+        cache[key] = pool_problem(db, obligation.config, pools, scope) is None
+    return cache[key]
+
+
+def unavailable_reason(db: Session, obligation: AssessmentObligation) -> str:
+    """The employee-facing reason an assessment cannot start, naming the department pool when there is one."""
+    from app.modules.assessment.service import GENERIC_UNAVAILABLE, obligation_pool_problem, unavailable_message
+
+    if not obligation.training.department_wise_questions:
+        return GENERIC_UNAVAILABLE  # Legacy wording, without counting the pool again.
+    return unavailable_message(obligation_pool_problem(db, obligation))
 
 
 def due_post_tests(db: Session, employee_id: uuid.UUID, now: datetime) -> list[AssessmentObligation]:
@@ -99,6 +111,7 @@ def unavailable_obligations(db: Session, employee_id: uuid.UUID, now: datetime |
 
 def alert_unavailable(db: Session, obligations: list[AssessmentObligation], now: datetime) -> None:
     """Tells L&D and the employee once per obligation. Safe to call on every sign-in."""
+    from app.modules.assessment.service import obligation_pool_problem, pool_message
     from app.modules.notifications.service import notify_employee, notify_roles
     from app.modules.training.locks import try_hold_training
 
@@ -106,13 +119,17 @@ def alert_unavailable(db: Session, obligations: list[AssessmentObligation], now:
         if not try_hold_training(db, obligation.training_id):
             continue  # Deleted meanwhile: no notification about a training that no longer exists.
         employee, title = obligation.employee, obligation.training.title
+        detail = ""
+        if obligation.training.department_wise_questions:
+            problem = obligation_pool_problem(db, obligation)
+            detail = f" {pool_message(problem, title)}" if problem else ""
         notify_roles(
             db,
             ("LD_ADMIN",),
             "ASSESSMENT_UNAVAILABLE",
             f"Assessment cannot start: {title}",
             f"{employee.full_name} ({employee.employee_code}) has a due assessment for {title}, but its question pool no longer satisfies "
-            "the assessment configuration. The employee is not blocked meanwhile. Add or reactivate questions, or update the configuration, "
+            f"the assessment configuration.{detail} The employee is not blocked meanwhile. Add or reactivate questions, or update the configuration, "
             "then open the training in Training Management and select Schedule pending assessments.",
             "/lnd/assessment-config",
             f"unavailable:{obligation.id}",
@@ -305,7 +322,7 @@ def access_state(db: Session, employee_id: uuid.UUID) -> dict:
     induction = induction_requirement(db, employee_id, now, alert=True)
     feedback = None if queue else feedback_due(db, employee_id)
     db.commit()  # Persist any timeout finalised above and any alert.
-    held = [{"obligation_id": str(o.id), "training_title": o.training.title, "reason": "QUESTION_POOL_INSUFFICIENT"} for o in unavailable]
+    held = [{"obligation_id": str(o.id), "training_title": o.training.title, "reason": "QUESTION_POOL_INSUFFICIENT", "message": unavailable_reason(db, o)} for o in unavailable]
     # An open page re-checks at next_change_at, timed against the server's clock (server_now), not the device's.
     # countdown: a scheduled post-test opening within COUNTDOWN_WINDOW, whose countdown screen opens by itself.
     # Only offered while the workspace is otherwise open: a due assessment and owed feedback come first.

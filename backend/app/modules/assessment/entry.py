@@ -67,7 +67,12 @@ def obligation_entry(db: Session, obligation: AssessmentObligation, now: datetim
     if obligation.due_at > now:
         return available("NOT_YET_OPEN")
     if not obligation_startable(db, obligation, cache):
-        return unavailable("QUESTION_POOL_INSUFFICIENT")
+        state = unavailable("QUESTION_POOL_INSUFFICIENT")
+        if obligation.training.department_wise_questions:  # Name the employee's department pool and its gap.
+            from app.modules.assessment.gate import unavailable_reason
+
+            state["entry_message"] = unavailable_reason(db, obligation)
+        return state
     return available("OPEN")
 
 

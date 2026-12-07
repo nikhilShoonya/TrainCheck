@@ -5,8 +5,11 @@ Departments supply only the question, four options, the correct letter and a top
 - the question ID is generated when L&D Admin confirms the import;
 - every imported question is Single choice: four distinct options and exactly one correct letter, A to D;
 - marks are 1 and difficulty is Easy (DEFAULT_MARKS, DEFAULT_DIFFICULTY). L&D changes them in the Question Bank;
-- there is no competency, explanation, department or function: those stay empty (all optional on questions) and
-  L&D can set them in the Question Bank. No competency is invented or created by an import;
+- the optional department column names an existing department (its code or name, case and surrounding spaces
+  ignored). It is never created by an import. Without it the question has no department (a legacy question): such
+  questions keep working for trainings that are not department-wise, and a department-wise training refuses them;
+- there is no competency, explanation or function: those stay empty (all optional on questions) and L&D can set them
+  in the Question Bank. No competency is invented or created by an import;
 - the level is L2 (every assessment question is; nothing is stored);
 - the language is the existing internal default, English. The text is stored exactly as supplied, never translated;
 - the status is Active once L&D Admin confirms, so the question can be drawn by the selected test straight away.
@@ -26,14 +29,21 @@ from app.models import Question, QuestionAnswerKey, QuestionTrainingTag
 
 FIELDS = ["question", "option_a", "option_b", "option_c", "option_d", "correct", "topic"]
 REQUIRED = list(FIELDS)
+# Optional columns. A file without them is a legacy file: its questions have no department.
+DEPARTMENT = "department"
+OPTIONAL = [DEPARTMENT]
+ALL_FIELDS = FIELDS + OPTIONAL
 OPTION_FIELDS = ["option_a", "option_b", "option_c", "option_d"]
 LETTERS = "ABCD"
 # Columns of earlier templates. A file that still has them is refused, so a value such as marks=2, active=Inactive
 # or training=... is never silently ignored.
-OLD_COLUMNS = ["id", "training", "department", "competency", "type", "options_extra", "explanation", "difficulty", "marks", "level", "language", "active", "function"]
+OLD_COLUMNS = ["id", "training", "competency", "type", "options_extra", "explanation", "difficulty", "marks", "level", "language", "active", "function"]
 
 # Version of the saved preview payload. Previews validated with an earlier template must be validated again.
-PAYLOAD_FORMAT = 3
+# Format 4 adds the department. Format 3 previews (no department) can still be confirmed as legacy questions for a
+# training that is not department-wise; a department-wise training needs them validated again.
+PAYLOAD_FORMAT = 4
+LEGACY_PAYLOAD_FORMAT = 3
 IMPORT_LANGUAGE = "English"  # The existing internal default; no detection, no translation.
 IMPORT_TYPE = QuestionType.MCQ_SINGLE.value
 DEFAULT_MARKS = Decimal("1")
@@ -63,9 +73,15 @@ def normalise(text: str | None) -> str:
     return " ".join(text.split()).casefold()
 
 
-def content_key(question_text: str) -> str:
-    """What identifies "the same question" within one training's test pool: its normalised text."""
-    return normalise(question_text)
+def content_key(question_text: str, department_id: str | uuid.UUID | None = None) -> tuple[str, str]:
+    """What identifies "the same question" within one training's test pool: its department and its normalised text.
+    The same text for two departments is two questions, and a department's question is never the legacy question
+    (no department) with the same text."""
+    return (str(department_id) if department_id else "", normalise(question_text))
+
+
+def payload_key(payload: dict) -> tuple[str, str]:
+    return content_key(payload["question_text"], payload.get("department_id"))
 
 
 def answer_mode(question_type_value: str) -> str:
@@ -135,8 +151,8 @@ class Pool:
     """
 
     def __init__(self, db: Session, training_id: uuid.UUID, test_type: str) -> None:
-        self.in_scope: dict[str, list[Existing]] = {}
-        self.other_test: dict[str, list[str]] = {}
+        self.in_scope: dict[tuple[str, str], list[Existing]] = {}
+        self.other_test: dict[tuple[str, str], list[str]] = {}
         rows = db.execute(
             select(QuestionTrainingTag.test_type, Question)
             .join(Question, Question.id == QuestionTrainingTag.question_id)
@@ -150,7 +166,7 @@ class Pool:
             for question_id, option_id in db.execute(select(QuestionAnswerKey.question_id, QuestionAnswerKey.option_id).where(QuestionAnswerKey.question_id.in_(ids))):
                 keys.setdefault(question_id, set()).add(option_id)
         for link_type, question in rows:
-            key = content_key(question.question_text)
+            key = content_key(question.question_text, question.department_id)
             if link_type is not None and link_type != test_type:
                 self.other_test.setdefault(key, []).append(question.question_code)
                 continue
@@ -165,13 +181,14 @@ class Pool:
 
     def add(self, payload: dict, code: str) -> None:
         """A question just imported is part of the pool for the rows after it."""
-        self.in_scope.setdefault(content_key(payload["question_text"]), []).append(Existing(code, "ACTIVE", payload_signature(payload)))
+        self.in_scope.setdefault(payload_key(payload), []).append(Existing(code, "ACTIVE", payload_signature(payload)))
 
     def match(self, payload: dict, test_label: str) -> tuple[str, str] | None:
         """("DUPLICATE" | "CONFLICT", message) when the question is already in this pool, else None."""
-        found = self.in_scope.get(content_key(payload["question_text"]))
+        found = self.in_scope.get(payload_key(payload))
         if not found:
             return None
+        test_label = pool_label(payload, test_label)
         sig = payload_signature(payload)
         for existing in found:
             if existing.signature == sig:
@@ -187,10 +204,44 @@ class Pool:
         )
 
     def other_test_note(self, payload: dict, test_label: str, other_label: str) -> str | None:
-        codes = self.other_test.get(content_key(payload["question_text"]))
+        codes = self.other_test.get(payload_key(payload))
         if not codes:
             return None
         return f"A question with the same text ({', '.join(codes)}) is in this training's {other_label} pool. Importing creates a separate {test_label} question; the existing question and its link are not changed."
+
+
+def pool_label(payload: dict, test_label: str) -> str:
+    """ "Post-test" or "Sales Post-test": duplicates are found only within the question's own department pool."""
+    name = payload.get("department_name")
+    return f"{name} {test_label}" if payload.get("department_id") and name else test_label
+
+
+# ---------- Departments ----------
+
+class DepartmentResolver:
+    """Resolves the department column against the existing departments: the code or the name, ignoring case and
+    surrounding (and repeated) spaces. Unknown, ambiguous and inactive departments are row errors; none is created."""
+
+    def __init__(self, departments) -> None:
+        self.by_code: dict[str, list] = {}
+        self.by_name: dict[str, list] = {}
+        for department in departments:
+            self.by_code.setdefault(normalise(department.code), []).append(department)
+            self.by_name.setdefault(normalise(department.name), []).append(department)
+
+    def resolve(self, raw: str):
+        """(department, None) or (None, problem)."""
+        key = normalise(raw)
+        found = {d.id: d for d in self.by_code.get(key, []) + self.by_name.get(key, [])}
+        if not found:
+            return None, f'No department "{raw.strip()}" exists. Use the code or name of an existing department (Departments & Functions). An import never creates departments.'
+        if len(found) > 1:
+            names = ", ".join(f"{d.name} ({d.code})" for d in sorted(found.values(), key=lambda d: d.code))
+            return None, f'"{raw.strip()}" matches more than one department: {names}. Use the department code instead.'
+        department = next(iter(found.values()))
+        if not department.is_active:
+            return None, f"{department.name} ({department.code}) is inactive. Use an active department, or reactivate it first."
+        return department, None
 
 
 GENERIC_STEM_HINT = (
@@ -217,6 +268,9 @@ def new_code(db: Session, taken: set[str]) -> str:
 # field name followed by a colon: in the PDF template that would read as a question field.
 RULES = [
     "Every question needs all seven fields: question, option_a, option_b, option_c, option_d, correct, topic.",
+    "The department field names the department the question is for: an existing department's code or name (for example SALES or Sales). The samples leave it blank: fill in your own.",
+    "For a training that uses department-wise questions the department is required. Without it a question has no department and is used only by trainings that are not department-wise.",
+    "Departments are never created by an import. The same question text may appear once for each department.",
     "Give four different answer options, A to D, and exactly one correct letter (A, B, C or D) in the correct field.",
     "The topic field is a short topic name of up to 160 characters. Question text is 3 to 4,000 characters.",
     "Do not add any other fields. The training and the Pre-test or Post-test are chosen by L&D when importing.",
@@ -224,7 +278,7 @@ RULES = [
     "L&D can change marks, difficulty, competency and explanation in the Question Bank after import.",
     "Questions are saved as English and their text is never translated. L&D corrects Hindi or Hinglish ones in the Question Bank.",
     "Once L&D confirms the import, the questions are Active and can be drawn by the selected Pre-test or Post-test.",
-    "A question already in the selected test's pool is skipped. The same text with changed options, answer or topic is flagged for review.",
+    "A question already in the selected test's pool for the same department is skipped. The same text with changed options, answer or topic is flagged for review.",
 ]
 SPREADSHEET_INSTRUCTIONS = [
     "TrainCheck question import template",

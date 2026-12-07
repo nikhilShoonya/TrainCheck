@@ -19,12 +19,12 @@ import { TrainingActionsMenu } from "@/features/admin/TrainingActionsMenu";
 import { WaiveSelectedDialog } from "@/features/admin/WaiveSelectedDialog";
 import { canWaiveAssessment, type WaiverEmployee } from "@/features/admin/waiver";
 import { activeDepartments, assignmentCounts, assignmentsHref, confirmBlockedReason, createdMessage, departmentOptions, departmentShown, EMPLOYEE_COLUMNS, EMPLOYEE_FILE_TYPES, filterEmployeeList, findEmployee, isEmployeeId, isInactive, joiningShown, NO_TRAINING_ASSIGNED, PASSWORD_RULE, plural, previewSummary, rowProblems, STATUS_OPTIONS, type AddEmployeeMode, type EmployeeImportResult, type EmployeeListItem, type EmployeePreview } from "@/features/admin/employeeView";
-import { acceptedFiles, commitSelection, fileTypesLabel, importFields, importSummary, needsRevalidation, selectionChanged, selectionProblem, templatePath, TEST_TYPE_HELP, TEST_TYPE_LABEL, TEST_TYPE_OPTIONS, testTypeLabel, type ImportCounts, type ImportSelection, type TestType } from "@/features/admin/importView";
+import { acceptedFiles, commitSelection, DEPARTMENT_IMPORT_HELP, fileTypesLabel, importFields, importSummary, needsRevalidation, recheckSummary, rowDepartment, selectionChanged, selectionProblem, templatePath, TEST_TYPE_HELP, TEST_TYPE_LABEL, TEST_TYPE_OPTIONS, testTypeLabel, type ImportCounts, type ImportSelection, type SchedulingRecheck, type TestType } from "@/features/admin/importView";
 import { QuestionDocIcon, QuestionSheetsArt } from "@/features/admin/QuestionCardArt";
 import { assignableTrainings, assignSummaryText, contextTestTypes, importQuestionsHref, linkedTestType, QUESTION_ASSIGN_STATUS, questionBankHref, questionCardsHref, questionTableHref, remainingSelection, showUnassignedCard, testTypeFromSlug, unassignedHref, type AssignResult, type QuestionCard, type UnassignedSummary } from "@/features/admin/questionBankView";
 import { ApiError, api, downloadFile, toQuery } from "@/lib/api";
 import { useApi, useSession } from "@/lib/hooks";
-import { checkPlan, defaultQuestionsPerAttempt, describePool, DIFFICULTIES, DIFFICULTY_LABEL, exclusionNotes, shortfallSentence, type Difficulty, type PlanCheck, type PoolReport } from "@/lib/pool";
+import { checkPlan, defaultQuestionsPerAttempt, DEPARTMENT_WISE_RULE, departmentChecks, departmentStatus, describePool, DIFFICULTIES, DIFFICULTY_LABEL, exclusionNotes, isDepartmentWise, shortfallSentence, type Difficulty, type PlanCheck, type PoolReport } from "@/lib/pool";
 import type { ConfigView, Named, OrgUnit, Summary, TrainingAdmin, TrendPoint } from "@/lib/types";
 import { dateTime, dateTimeIn, day, firstName, nowIn, ORG_TIMEZONE, percent, todayInOrg } from "@/lib/utils";
 import Link from "next/link";
@@ -255,6 +255,7 @@ function TrainingForm({ training, onClose, onSaved }: { training: TrainingAdmin 
       refresher_text: form.get("refresher_text") || null,
       refresher_url: form.get("refresher_url") || null,
       pretest_enabled: form.has("pretest_enabled"),
+      department_wise_questions: form.has("department_wise_questions"),
       // Level 3 settings are hidden while Behaviour is switched off; the stored values are kept unchanged.
       behaviour_enabled: behaviourOn ? form.has("behaviour_enabled") : (training?.behaviour_enabled ?? false),
       // There is one behaviour follow-up, 30 days after completion ([] = none). While Level 3 is switched off
@@ -299,6 +300,12 @@ function TrainingForm({ training, onClose, onSaved }: { training: TrainingAdmin 
       <label className="checkline">
         <input type="checkbox" name="pretest_enabled" defaultChecked={training?.pretest_enabled} /> Offer an optional pre-test before completion
       </label>
+      <label className="checkline">
+        <input type="checkbox" name="department_wise_questions" defaultChecked={training ? Boolean(training.department_wise_questions) : true} aria-describedby="department-wise-help" /> Department-wise questions
+      </label>
+      <p className="small" id="department-wise-help">
+        {DEPARTMENT_WISE_RULE} On by default for new trainings. Untick it to draw from every active question linked to the training, whatever its department.
+      </p>
       {behaviourOn ? (
         <label className="checkline">
           <input type="checkbox" name="behaviour_enabled" defaultChecked={training?.behaviour_enabled ?? true} /> Schedule the {FOLLOWUP_DAYS}-day behaviour follow-up (Level 3)
@@ -2991,7 +2998,11 @@ interface ImportJob {
   accepted_rows: number;
   rejected_rows: number;
   created_at: string;
-  rows?: { row: number; record: string; status: string; errors: { field: string; message: string }[] }[];
+  rows?: { row: number; record: string; status: string; errors: { field: string; message: string }[]; department?: string | null; legacy?: boolean }[];
+  /** The selected training draws questions per department: every row needs a department. */
+  department_wise?: boolean;
+  /** After confirming a department-wise post-test import: employees whose department pool became ready. */
+  scheduling_recheck?: SchedulingRecheck | null;
   assessments_not_scheduled?: number;
   assignments_created?: number;
   /** Rows by outcome: VALID (preview), IMPORTED, DUPLICATE, CONFLICT, INVALID. Present when the rows are loaded. */
@@ -3115,7 +3126,7 @@ function ImportCentreInner() {
       // The server imports with the training and test type saved at validation; these are only compared with them.
       const done = await api.post<ImportJob>(`/admin/imports/${job.id}/commit`, commitSelection(job, formSnapshot()));
       setJob(done);
-      toast(importSummary(done));
+      toast(`${importSummary(done)} ${recheckSummary(done.scheduling_recheck)}`.trim());
       void recent.reload();
     } catch (e) {
       setError(fieldErrors(e));
@@ -3315,6 +3326,16 @@ function ImportCentreInner() {
               {importSummary(job)}
               {importNotes(job)}
               <ImportTrainingLinks job={job} />
+              {job.department_wise ? (
+                <p className="import-training" id="import-department-notice">
+                  {DEPARTMENT_IMPORT_HELP}
+                </p>
+              ) : null}
+              {recheckSummary(job.scheduling_recheck) ? (
+                <p className="import-training" id="import-recheck">
+                  {recheckSummary(job.scheduling_recheck)}
+                </p>
+              ) : null}
               {job.difficulty_notice ? (
                 <p className="import-training" id="import-difficulty-notice">
                   {job.difficulty_notice}
@@ -3322,12 +3343,13 @@ function ImportCentreInner() {
               ) : null}
             </div>
             <DataTable
-              headers={["Row", "Record", "Status", "Problem"]}
+              headers={job.import_type === "QUESTIONS" ? ["Row", "Record", "Department", "Status", "Problem"] : ["Row", "Record", "Status", "Problem"]}
               rows={(job.rows ?? []).map((r) => {
                 const [label, tone] = ROW_STATUS[r.status] ?? [r.status, "info"];
                 return [
                   r.row,
                   r.record,
+                  ...(job.import_type === "QUESTIONS" ? [rowDepartment(r)] : []),
                   <span key="s" className={`badge ${tone}`} data-sort={label}>
                     {label}
                   </span>,
@@ -3457,6 +3479,7 @@ const UNAPPLIED_IMPORT = ["READY", "CANCELLED", "FAILED"];
 
 /** Live question pool readiness inside the settings form. Counts come from the backend. */
 function PoolPanel({ training, report, count, mix, check, reload, onUseEligible }: { training: TrainingAdmin; report: PoolReport; count: number | null; mix: Record<Difficulty, number> | null; check: PlanCheck; reload: () => void; onUseEligible: () => void }) {
+  if (isDepartmentWise(report)) return <DepartmentPoolPanel training={training} report={report} count={count} mix={mix} check={check} reload={reload} />;
   const exclusions = exclusionNotes(report);
   const bankHref = questionTableHref(training.id, report.assessment_type);
   const actions = (
@@ -3534,6 +3557,64 @@ function PoolPanel({ training, report, count, mix, check, reload, onUseEligible 
   );
 }
 
+/** A department-wise training's pools: one row per relevant department (assigned employees' departments, then the
+ *  training's target departments). A short department never blocks saving; it holds only its own employees. */
+function DepartmentPoolPanel({ training, report, count, mix, check, reload }: { training: TrainingAdmin; report: PoolReport; count: number | null; mix: Record<Difficulty, number> | null; check: PlanCheck; reload: () => void }) {
+  const rows = departmentChecks(report, count, mix);
+  const short = rows.filter((d) => !d.ready);
+  return (
+    <section className="tc-pool" aria-labelledby="pool-title" aria-live="polite">
+      <h3 id="pool-title">{report.assessment_type === "PRE_TEST" ? "Pre-test" : "Post-test"} question pools by department</h3>
+      <p className="small">{DEPARTMENT_WISE_RULE}</p>
+      {!rows.length ? (
+        <div className="notice">No department to check yet. Pools are checked for the departments of the employees assigned to {training.title} (and its target departments), and again when each assessment is scheduled and started.</div>
+      ) : short.length && count ? (
+        <div className="notice danger">
+          <div>
+            Not ready for {short.map((d) => d.name).join(", ")}. You can still save: only those employees are held, with the reason shown to them, until their questions are added. Other departments are not affected.
+          </div>
+        </div>
+      ) : count ? (
+        <div className="notice">
+          <div>Ready for every department checked: each employee gets {count} questions from their own department.</div>
+        </div>
+      ) : null}
+      {rows.length ? (
+        <DataTable
+          all
+          headers={["Department", "Eligible", ...(mix ? DIFFICULTIES.map((d) => DIFFICULTY_LABEL[d]) : []), "Required", "Status"]}
+          rows={rows.map((d) => [
+            d.name,
+            d.eligible,
+            ...(mix ? DIFFICULTIES.map((level) => `${d.byDifficulty[level]} / ${mix[level] || 0}`) : []),
+            count ?? "—",
+            <span key="s" className={`badge ${d.ready ? "success" : "danger"}`}>
+              {count ? departmentStatus(d) : "Enter questions per attempt"}
+            </span>,
+          ])}
+        />
+      ) : null}
+      {report.without_department ? <p className="small">{report.without_department} active linked question{report.without_department === 1 ? " has" : "s have"} no department and {report.without_department === 1 ? "is" : "are"} never drawn while department-wise questions are on. Set a department in the Question Bank or import them again with a department.</p> : null}
+      {check.mixMismatch ? (
+        <p className="form-error" role="alert">
+          The difficulty counts total {check.mixTotal}, but questions per attempt is {count ?? "not set"}. Make them equal.
+        </p>
+      ) : null}
+      <div className="row wrap">
+        <a className="btn secondary" href={questionTableHref(training.id, report.assessment_type)} target="_blank" rel="noopener noreferrer">
+          <Icon name="file" /> Open Question Bank
+        </a>
+        <a className="btn secondary tone-data" href="/lnd/imports" target="_blank" rel="noopener noreferrer">
+          <Icon name="upload" /> Import questions
+        </a>
+        <Btn kind="text" onClick={reload}>
+          <Icon name="refresh" /> Refresh counts
+        </Btn>
+      </div>
+    </section>
+  );
+}
+
 const mixFor = (count: number): Record<Difficulty, string> => {
   const easy = Math.round(count * 0.4);
   const medium = Math.round(count * 0.4);
@@ -3555,7 +3636,9 @@ function ConfigForm({ training, kind, onClose, onSaved }: { training: TrainingAd
 
   // An admin-configured count is kept as it is; a new form suggests min(10, eligible) from the backend.
   const [countInput, setCountInput] = useState<string | null>(current ? String(current.question_count) : null);
-  const suggested = pool.data ? defaultQuestionsPerAttempt(null, pool.data.eligible) : null;
+  const departmentWise = pool.data ? isDepartmentWise(pool.data) : false;
+  // Department-wise: the backend suggests min(10, the smallest department pool).
+  const suggested = pool.data ? (departmentWise ? pool.data.suggested_question_count || null : defaultQuestionsPerAttempt(null, pool.data.eligible)) : null;
   const countText = countInput ?? (suggested === null ? "" : String(suggested));
   const count = countText === "" ? null : Number(countText);
   const [useMix, setUseMix] = useState(Boolean(current?.difficulty_mix));
@@ -3572,7 +3655,7 @@ function ConfigForm({ training, kind, onClose, onSaved }: { training: TrainingAd
   const savedDate = savedOpening?.date ?? current?.schedule_date;
   const minDate = savedDate && savedDate < today ? savedDate : today;
 
-  const blocked = !pool.data ? null : pool.data.eligible === 0 ? "Add eligible questions to this training before saving." : !count ? "Enter the questions per attempt." : check && !check.ready ? "Fix the question pool problem shown above before saving." : null;
+  const blocked = !pool.data ? null : departmentWise ? (!count ? "Enter the questions per attempt." : check && !check.ready ? "Make the difficulty counts equal to the questions per attempt." : null) : pool.data.eligible === 0 ? "Add eligible questions to this training before saving." : !count ? "Enter the questions per attempt." : check && !check.ready ? "Fix the question pool problem shown above before saving." : null;
 
   return (
     <DialogForm
@@ -3627,7 +3710,7 @@ function ConfigForm({ training, kind, onClose, onSaved }: { training: TrainingAd
         <TextField label="Pass mark (%) *" name="pass_mark_percent" type="number" required min={0} max={100} step="0.01" defaultValue={current?.pass_mark_percent ?? 70} />
         {post ? <TextField label="Maximum attempts *" name="max_attempts" type="number" required min={1} max={10} defaultValue={current?.max_attempts ?? 3} /> : null}
       </div>
-      {current && pool.data && current.question_count > pool.data.eligible ? <p className="small">Your saved value of {current.question_count} is kept as entered. It is not reduced automatically.</p> : null}
+      {current && pool.data && !departmentWise && current.question_count > pool.data.eligible ? <p className="small">Your saved value of {current.question_count} is kept as entered. It is not reduced automatically.</p> : null}
       {post ? (
         <>
           <h3>Scheduling after completion</h3>
@@ -3668,7 +3751,7 @@ function ConfigForm({ training, kind, onClose, onSaved }: { training: TrainingAd
       {useMix ? (
         <div className="form-grid">
           {DIFFICULTIES.map((d) => (
-            <TextField key={d} label={`${DIFFICULTY_LABEL[d]} (${pool.data?.eligible_by_difficulty[d] ?? "…"} available)`} name={d.toLowerCase()} type="number" min={0} value={mixInput[d]} onChange={(e) => setMixInput((m) => ({ ...m, [d]: e.target.value }))} />
+            <TextField key={d} label={departmentWise ? `${DIFFICULTY_LABEL[d]} (per department, see above)` : `${DIFFICULTY_LABEL[d]} (${pool.data?.eligible_by_difficulty[d] ?? "…"} available)`} name={d.toLowerCase()} type="number" min={0} value={mixInput[d]} onChange={(e) => setMixInput((m) => ({ ...m, [d]: e.target.value }))} />
           ))}
         </div>
       ) : (

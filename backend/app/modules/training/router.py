@@ -45,7 +45,7 @@ from app.models import (
 )
 from app.modules.assessment.gate import finished_attempts, obligation_startable
 from app.modules.assessment.scheduling import CalendarView, fixed_instant, load_calendar
-from app.modules.assessment.service import PoolData, active_config, counted_attempts, next_config_version, pool_message, pool_problem, pool_report
+from app.modules.assessment.service import PoolData, active_config, counted_attempts, employee_scope, next_config_version, obligation_pool_problem, pool_message, pool_problem, scope_cache_key, training_pool_report
 from app.modules.behaviour.service import FOLLOWUP_DAYS
 from app.modules.notifications.service import notify_employee
 from app.modules.organisation.people import is_learner
@@ -83,6 +83,9 @@ class TrainingIn(Strict):
     refresher_text: str | None = Field(default=None, max_length=4000)
     refresher_url: str | None = Field(default=None, max_length=500)
     pretest_enabled: bool = False
+    # Each employee's assessments draw only their own department's questions. Omitted: keep the training's setting
+    # (on for a new training).
+    department_wise_questions: bool | None = None
     behaviour_enabled: bool = True
     followup_days: list[int] = Field(default_factory=lambda: [FOLLOWUP_DAYS], max_length=10)
     item_minimum_sample: int = Field(default=10, ge=1, le=1000)
@@ -184,13 +187,14 @@ def config_view(config: AssessmentConfig | None, calendar: CalendarView | None =
     }
 
 
-def config_pool(db: Session, training_id: uuid.UUID, config: AssessmentConfig | None, pools: PoolData | None = None, *, assessment_type: str) -> dict:
-    """One test's question pool measured against its active configuration. Without one, readiness is NOT_CONFIGURED."""
+def config_pool(db: Session, training: Training, config: AssessmentConfig | None, pools: PoolData | None = None, *, assessment_type: str) -> dict:
+    """One test's question pool measured against its active configuration. Without one, readiness is NOT_CONFIGURED.
+    A department-wise training reports each relevant department's pool (training_pool_report)."""
     if config is None:
-        report = pool_report(db, training_id, pools=pools, assessment_type=assessment_type)
+        report = training_pool_report(db, training, pools=pools, assessment_type=assessment_type)
         report.update({"reason": "NOT_CONFIGURED", "reasons": ["NOT_CONFIGURED"], "ready": False})
         return report
-    return pool_report(db, training_id, config.question_count, config.difficulty_mix, pools, assessment_type=assessment_type)
+    return training_pool_report(db, training, config.question_count, config.difficulty_mix, pools, assessment_type=assessment_type)
 
 
 class TrainingData:
@@ -228,9 +232,9 @@ def training_view(db: Session, t: Training, detail: bool = False, data_for: Trai
     loaded = data_for or TrainingData(db, [t])
     enrolments = loaded.enrolments[t.id]
     post = loaded.post.get(t.id)
-    pool = config_pool(db, t.id, post, loaded.pools, assessment_type=AssessmentType.POST_TEST)
+    pool = config_pool(db, t, post, loaded.pools, assessment_type=AssessmentType.POST_TEST)
     # The pre-test draws from its own pool; pre-test-only questions never make the post-test look ready.
-    pre_pool = pool_report(db, t.id, pools=loaded.pools, assessment_type=AssessmentType.PRE_TEST)
+    pre_pool = training_pool_report(db, t, pools=loaded.pools, assessment_type=AssessmentType.PRE_TEST)
     readiness = service.readiness_from(t, post, pool if post else None)
     pending = [e for e in enrolments if e.completion and service.current_post_obligation(e) is None]
     unavailable = loaded.unavailable[t.id]
@@ -251,6 +255,7 @@ def training_view(db: Session, t: Training, detail: bool = False, data_for: Trai
         "functions": [{"id": str(f.id), "name": f.name} for f in t.functions],
         "competencies": [{"id": str(c.id), "name": c.name} for c in t.competencies],
         "pretest_enabled": t.pretest_enabled,
+        "department_wise_questions": t.department_wise_questions,
         "behaviour_enabled": t.behaviour_enabled,
         "followup_days": t.followup_days,
         "item_minimum_sample": t.item_minimum_sample,
@@ -319,6 +324,8 @@ def _apply_training(db: Session, t: Training, body: TrainingIn) -> None:
     t.target_scope = body.target_scope
     t.refresher_text, t.refresher_url = body.refresher_text, body.refresher_url
     t.pretest_enabled, t.behaviour_enabled = body.pretest_enabled, body.behaviour_enabled
+    if body.department_wise_questions is not None:
+        t.department_wise_questions = body.department_wise_questions
     t.followup_days, t.item_minimum_sample = body.followup_days, body.item_minimum_sample
     t.departments = departments if needs_department else []
     t.functions = functions if needs_function else []
@@ -343,7 +350,9 @@ def list_trainings(_: CurrentUser = Depends(require_admin), db: Session = Depend
 @router.post("/trainings")
 def create_training(body: TrainingIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
     code = (body.training_code or f"TRN-{uuid.uuid4().hex[:6]}").upper()
-    training = Training(training_code=code, title=body.title, status=TrainingStatus.DRAFT)
+    # New trainings use department-wise questions unless L&D unticks it (decision of 7 Dec 2026). Trainings created
+    # before keep their own setting (off unless L&D turned it on).
+    training = Training(training_code=code, title=body.title, status=TrainingStatus.DRAFT, department_wise_questions=True)
     db.add(training)
     _apply_training(db, training, body)
     try:
@@ -389,6 +398,7 @@ def _training_audit(t: Training) -> dict:
         "departments": sorted(d.code for d in t.departments),
         "functions": sorted(f.code for f in t.functions),
         "pretest_enabled": t.pretest_enabled,
+        "department_wise_questions": t.department_wise_questions,
         "refresher_url": t.refresher_url,
         "refresher_text_changed": None,
         "behaviour_enabled": t.behaviour_enabled,
@@ -413,8 +423,11 @@ def update_training(training_id: uuid.UUID, body: TrainingIn, user: CurrentUser 
 def set_training_status(training_id: uuid.UUID, body: StatusIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
     training = _held_training(db, training_id)
     if body.status == TrainingStatus.ACTIVE:
-        problem = config_pool(db, training.id, active_config(db, training.id, AssessmentType.POST_TEST), assessment_type=AssessmentType.POST_TEST)
-        if not problem["ready"]:
+        problem = config_pool(db, training, active_config(db, training.id, AssessmentType.POST_TEST), assessment_type=AssessmentType.POST_TEST)
+        # A department-wise training activates with department shortages: they block only that department's
+        # employees, at scheduling and at the start. Missing rules or a mix that does not add up still refuse.
+        blocking = [r for r in problem.get("reasons", []) if r != "DEPARTMENT_POOL_INSUFFICIENT"] if training.department_wise_questions else (problem.get("reasons") or ["NOT_READY"])
+        if not problem["ready"] and blocking:
             raise ApiError(422, "QUESTION_POOL_INSUFFICIENT", "This training cannot be activated yet. " + pool_message(problem, training.title), problem)
     before = training.status
     training.status = body.status
@@ -512,7 +525,7 @@ def question_pool(
     mix = None
     if easy is not None or medium is not None or hard is not None:
         mix = {"EASY": easy or 0, "MEDIUM": medium or 0, "HARD": hard or 0}
-    return ok(pool_report(db, training.id, question_count, mix, assessment_type=assessment_type))
+    return ok(training_pool_report(db, training, question_count, mix, assessment_type=assessment_type))
 
 @router.post("/trainings/{training_id}/assessment-configs")
 def create_config(training_id: uuid.UUID, body: ConfigIn, user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
@@ -567,7 +580,12 @@ def create_config(training_id: uuid.UUID, body: ConfigIn, user: CurrentUser = De
         created_by=user.id,
         is_active=False,
     )
-    problem = pool_problem(db, candidate)
+    if training.department_wise_questions:
+        # Saved with department shortages (decision of 4 Dec 2026): each one blocks only its own department's
+        # employees, who are told why. The saved rules report every department's pool for L&D to complete.
+        problem = None
+    else:
+        problem = pool_problem(db, candidate)
     if problem:
         raise ApiError(422, "QUESTION_POOL_INSUFFICIENT", pool_message(problem, training.title), problem)
     try:
@@ -585,7 +603,10 @@ def create_config(training_id: uuid.UUID, body: ConfigIn, user: CurrentUser = De
     except IntegrityError as exc:
         db.rollback()
         raise conflict("CONFIG_CHANGED_MEANWHILE", "These assessment rules were saved by someone else at the same moment. Reload the page and save again.") from exc
-    return ok({**config_view(candidate, calendar), "applied": applied})
+    department_pools = None
+    if training.department_wise_questions:
+        department_pools = training_pool_report(db, training, candidate.question_count, candidate.difficulty_mix, assessment_type=candidate.assessment_type)
+    return ok({**config_view(candidate, calendar), "applied": applied, "question_pool": department_pools})
 
 
 # ---------- Enrolment and completion ----------
@@ -618,10 +639,18 @@ class IssueFinder:
         self.startable: dict = {}
         self.configs: dict[uuid.UUID, AssessmentConfig | None] = {}
 
-    def ready(self, training: Training) -> service.Readiness:
-        if training.id not in self.readiness:
-            self.readiness[training.id] = service.assessment_readiness(self.db, training)
-        return self.readiness[training.id]
+    def ready(self, training: Training, employee=None) -> service.Readiness:
+        """The training's readiness, or for a department-wise training the employee's department pool's."""
+        key = training.id
+        if training.department_wise_questions and employee is not None:
+            scope = employee_scope(training, employee)
+            key = (training.id, scope_cache_key(scope))
+            if key not in self.readiness:
+                self.readiness[key] = service.employee_readiness(self.db, training, employee)
+            return self.readiness[key]
+        if key not in self.readiness:
+            self.readiness[key] = service.assessment_readiness(self.db, training)
+        return self.readiness[key]
 
     def max_attempts(self, training_id: uuid.UUID) -> int | None:
         """The attempt limit a cycle without its assessment yet will get: the active post-test rules'."""
@@ -632,12 +661,17 @@ class IssueFinder:
 
     def issue(self, e: Enrolment, current: AssessmentObligation | None) -> dict | None:
         if e.completion is not None and current is None:
-            readiness = self.ready(e.training)
+            readiness = self.ready(e.training, e.employee)
             if readiness.ready:
                 return {"code": "NOT_SCHEDULED", "message": "Completion is recorded but the assessment was not scheduled. The training can run an assessment now.", "action": "Open the training in Training Management and select Schedule pending assessments."}
             return {"code": "NOT_SCHEDULED", "message": f"Completion is recorded but the assessment was not scheduled. {readiness.message}", "action": readiness.action}
         if current is not None and current.status in service.OPEN_OBLIGATION_STATUSES and not obligation_startable(self.db, current, self.startable):
-            return {"code": "UNAVAILABLE", "message": "The question pool no longer satisfies this assessment's configuration, so it cannot start and does not block the employee.", "action": f"Add or reactivate questions, or update the configuration, {service.SCHEDULE_ACTION}"}
+            message = "The question pool no longer satisfies this assessment's configuration, so it cannot start and does not block the employee."
+            if e.training.department_wise_questions:
+                problem = obligation_pool_problem(self.db, current)
+                if problem:
+                    message = f"{pool_message(problem, e.training.title)} The assessment cannot start and does not block the employee."
+            return {"code": "UNAVAILABLE", "message": message, "action": f"Add or reactivate questions, or update the configuration, {service.SCHEDULE_ACTION}"}
         return None
 
 

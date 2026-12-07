@@ -28,7 +28,7 @@ def configs(db, training_id):
 
 def test_zero_eligible_questions(world, client_for, db):  # 1
     admin = client_for(world.admin)
-    training_id = admin.post("/admin/trainings", json={"title": "Sales Basics", "training_code": "SALES1"}).json()["data"]["id"]
+    training_id = admin.post("/admin/trainings", json={"title": "Sales Basics", "training_code": "SALES1", "department_wise_questions": False}).json()["data"]["id"]
     report = pool(admin, training_id)
     assert (report["linked_total"], report["eligible"], report["suggested_question_count"]) == (0, 0, 0)
 
@@ -136,7 +136,7 @@ def test_adding_questions_after_a_failed_save(world, client_for, db):  # 11
 
 def test_successful_save_then_activation(world, client_for):  # 12
     admin = client_for(world.admin)
-    training_id = admin.post("/admin/trainings", json={"title": "Fresh", "training_code": "FRESH"}).json()["data"]["id"]
+    training_id = admin.post("/admin/trainings", json={"title": "Fresh", "training_code": "FRESH", "department_wise_questions": False}).json()["data"]["id"]
     early = admin.post(f"/admin/trainings/{training_id}/status", json={"status": "ACTIVE"})
     assert early.status_code == 422 and "no assessment configuration" in early.json()["error"]["message"]
 

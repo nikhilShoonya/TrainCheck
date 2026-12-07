@@ -477,6 +477,8 @@ interface PreTestInfo {
   training_title: string;
   training_description: string | null;
   available: boolean;
+  /** Why it cannot start now, when the server knows (for example, too few questions in the employee's department). */
+  unavailable_message?: string | null;
   question_count: number | null;
   duration_seconds: number | null;
   violation_limit: number | null;
@@ -541,7 +543,7 @@ export function PreTestFlow({ enrolmentId }: { enrolmentId: string }) {
         <section className="gate-panel">
           <span className="eyebrow">PRE-TRAINING BASELINE · {info.training_title}</span>
           <h1 tabIndex={-1}>This pre-test is not available</h1>
-          <p>It may already be taken or the training may be completed. Your trainings show every pre-test you can take.</p>
+          <p>{info.unavailable_message ?? "It may already be taken or the training may be completed. Your trainings show every pre-test you can take."}</p>
           <Btn kind="wide" onClick={() => router.push("/employee/trainings")}>
             Open my trainings <Icon name="arrow" />
           </Btn>

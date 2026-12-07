@@ -247,8 +247,10 @@ class AssignIn(BaseModel):
     test_type: AssessmentType
 
 
-def _not_drawn_reason(q: Question, has_key: bool) -> str | None:
+def _not_drawn_reason(q: Question, has_key: bool, training: Training | None = None) -> str | None:
     """Why a linked question would still not be drawn: the assessment engine's eligibility rule (pool_report)."""
+    if training is not None and training.department_wise_questions and q.department_id is None:
+        return "It has no department: this training uses department-wise questions, so it will not be drawn until a department is set."
     if q.status != QuestionStatus.ACTIVE:
         return "Inactive: it will not be drawn until it is activated."
     if not has_key:
@@ -300,7 +302,7 @@ def assign_questions(body: AssignIn, user: CurrentUser = Depends(require_admin),
             results.append({"question_id": str(question_id), "question_code": None, "status": "NOT_FOUND", "test_type": None, "warning": None, "message": "This question no longer exists."})
             continue
         link_type = existing.get(question_id)
-        warning = _not_drawn_reason(q, question_id in keys)
+        warning = _not_drawn_reason(q, question_id in keys, training)
         if question_id in inserted:
             status, message = "ASSIGNED", f"Assigned to the {label}."
         elif link_type is None:

@@ -261,12 +261,21 @@ def get_pre_test(enrolment_id: uuid.UUID, user: CurrentUser = Depends(require_ga
     cancelled = enrolment.enrolment_status == EnrolmentStatus.CANCELLED  # Audit B16: a cancelled assignment offers nothing.
     first_cycle = enrolment.training_cycle == 1  # Re-training does not offer the pre-test again.
     available = bool(not cancelled and first_cycle and training.pretest_enabled and config is not None and not taken and (enrolment.completion is None or active is not None))
+    unavailable_message = None
+    scope = service.employee_scope(training, enrolment.employee)
+    if available and active is None and scope is not None:
+        # Department-wise: the pre-test draws only the employee's department pool. Say now, by department, when it
+        # cannot start; starting would refuse it with the same reason.
+        problem = service.pool_problem(db, config, scope=scope)
+        if problem:
+            available, unavailable_message = False, service.unavailable_message(problem)
     return ok(
         {
             "enrolment_id": str(enrolment.id),
             "training_title": training.title,
             "training_description": training.description,
             "available": available,
+            "unavailable_message": unavailable_message,
             "question_count": config.question_count if config else None,
             "duration_seconds": config.duration_seconds if config else None,
             "violation_limit": config.violation_limit if config else None,

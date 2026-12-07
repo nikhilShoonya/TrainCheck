@@ -269,7 +269,7 @@ def test_completion_flow_through_api(world, db, client_for):
 
 def test_activation_needs_ready_pool(world, db, client_for):  # BR §20.4
     admin = client_for(world.admin)
-    created = admin.post("/admin/trainings", json={"title": "Draft", "training_code": "D1"}).json()["data"]
+    created = admin.post("/admin/trainings", json={"title": "Draft", "training_code": "D1", "department_wise_questions": False}).json()["data"]
     response = admin.post(f"/admin/trainings/{created['id']}/status", json={"status": "ACTIVE"})
     assert response.status_code == 422
     config = admin.post(f"/admin/trainings/{created['id']}/assessment-configs", json={"question_count": 99, "duration_minutes": 10})
@@ -546,7 +546,7 @@ def test_templates_download_and_import_cleanly(world, db, client_for):
         template = admin.get(f"/admin/imports/templates/QUESTIONS?format={fmt}")
         assert template.status_code == 200
         if fmt == "csv":
-            assert template.content.decode("utf-8-sig").splitlines()[0] == "question,option_a,option_b,option_c,option_d,correct,topic"
+            assert template.content.decode("utf-8-sig").splitlines()[0] == "question,option_a,option_b,option_c,option_d,correct,topic,department"  # department is optional
         job = upload(admin, "QUESTIONS", f"template.{fmt}", template.content, training.id).json()["data"]
         assert job["accepted_rows"] == 3, job
     assert admin.get("/admin/imports/templates/QUESTIONS?format=xlsx").content.startswith(b"PK")

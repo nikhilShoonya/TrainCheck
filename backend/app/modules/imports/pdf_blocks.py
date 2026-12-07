@@ -15,15 +15,17 @@ from pypdf import PdfReader
 from pypdf.errors import FileNotDecryptedError, PyPdfError
 
 from app.core.errors import ApiError
-from app.modules.imports.question_format import FIELDS, RULES
+from app.modules.imports.question_format import FIELDS, OPTIONAL, RULES
 
 MAX_PAGES = 300
 MAX_TEXT_CHARS = 2_000_000
 
 COLUMNS = list(FIELDS)
+# Optional labels (department). A PDF that uses none of them reads as a legacy file without that column.
+LABELS = COLUMNS + list(OPTIONAL)
 BLOCK_START = "question"
 # Labels of earlier PDF templates. Finding one means the file was made from an old template.
-OLD_LABELS = {"id", "training", "department", "competency", "type", "options_extra", "explanation", "difficulty", "marks", "level", "language", "status", "active", "function", "a", "b", "c", "d", "more options"}
+OLD_LABELS = {"id", "training", "competency", "type", "options_extra", "explanation", "difficulty", "marks", "level", "language", "status", "active", "function", "a", "b", "c", "d", "more options"}
 _LABEL_LINE = re.compile(r"^(more options|[a-z][a-z_]*)\s*:\s*(.*)$", re.IGNORECASE)
 _SEPARATOR = re.compile(r"^-{3,}$")
 UNSUPPORTED = (
@@ -85,8 +87,8 @@ def parse_blocks(text: str) -> TableRows:
         match = _LABEL_LINE.match(line)
         label = match.group(1).lower() if match else None
         if label in OLD_LABELS:
-            raise _bad_file(f'This PDF uses an old question template (it has the label "{match.group(1)}:"). Download the new PDF template: each question has only question, option_a, option_b, option_c, option_d, correct and topic.')
-        column = label if label in COLUMNS else None
+            raise _bad_file(f'This PDF uses an old question template (it has the label "{match.group(1)}:"). Download the new PDF template: each question has question, option_a, option_b, option_c, option_d, correct, topic and an optional department.')
+        column = label if label in LABELS else None
         value = match.group(2).strip() if match else ""
         if column == BLOCK_START:
             current = {BLOCK_START: value}
@@ -107,9 +109,10 @@ def parse_blocks(text: str) -> TableRows:
             current[last] = f"{current[last]} {line}".strip()
     if not blocks:
         raise _bad_file(f"No questions were found. {UNSUPPORTED}")
-    rows = TableRows([COLUMNS])
+    columns = COLUMNS + [c for c in OPTIONAL if any(c in block for block in blocks)]
+    rows = TableRows([columns])
     rows.first_data_row = 1
-    rows.extend([block.get(c, "") for c in COLUMNS] for block in blocks)
+    rows.extend([block.get(c, "") for c in columns] for block in blocks)
     return rows
 
 
@@ -151,7 +154,7 @@ def template_pdf(samples: list[dict[str, str]]) -> bytes:
             write(part, size=9)
     for sample in samples:
         y -= 10
-        for column in COLUMNS:
+        for column in [c for c in LABELS if c in sample]:
             lines = textwrap.wrap(f"{column}: {sample.get(column, '')}", 95) or [f"{column}:"]
             write(lines[0])
             for more in lines[1:]:

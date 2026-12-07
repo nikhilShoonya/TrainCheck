@@ -11,9 +11,9 @@ from app.core.audit import record_audit
 from app.core.clock import utcnow
 from app.core.enums import AssessmentType, AttendanceStatus, EnrolmentStatus, ImportStatus, ImportType, QuestionStatus, TrainingStatus
 from app.core.errors import ApiError, conflict, validation
-from app.models import Employee, Enrolment, ImportJob, ImportJobRow, Question, QuestionRevision, QuestionTrainingTag, Training, TrainingCompletion
+from app.models import Department, Employee, Enrolment, ImportJob, ImportJobRow, Question, QuestionRevision, QuestionTrainingTag, Training, TrainingCompletion
 from app.modules.assessment.scheduling import load_calendar
-from app.modules.assessment.service import active_config, pool_report
+from app.modules.assessment.service import DepartmentScope, active_config, pool_report
 from app.modules.imports import question_format as qf
 from app.modules.imports.parsing import clip, has_formula
 from app.modules.organisation.people import is_learner
@@ -28,11 +28,12 @@ IMPORT_ATTENDANCE = {a.value for a in AttendanceStatus} - {AttendanceStatus.PEND
 # Questions can be prepared before activation, so Draft trainings are accepted; Archived ones are not.
 IMPORTABLE_TRAINING_STATUSES = (TrainingStatus.DRAFT, TrainingStatus.ACTIVE)
 
-# Three sample MCQs: four options and one correct letter each.
+# Three sample MCQs: four options and one correct letter each. The department is left blank: departments differ per
+# organisation, so L&D fills in its own (required for department-wise trainings).
 QUESTION_SAMPLES = [
-    {"question": "A customer uploads an expired address proof. What should you do?", "option_a": "Approve it because the name matches", "option_b": "Request a valid document through the approved process", "option_c": "Ask a colleague to approve it", "option_d": "Close the application without notice", "correct": "B", "topic": "Identity checks"},
-    {"question": "Which of these can be accepted as current proof of address?", "option_a": "A passport that expired last year", "option_b": "A handwritten note from a neighbour", "option_c": "A bank statement dated this quarter", "option_d": "A photo of an unsigned form", "correct": "C", "topic": "Identity checks"},
-    {"question": "How should customer identity documents be shared with a colleague?", "option_a": "Through personal email", "option_b": "Through the approved document system", "option_c": "Through a messaging app", "option_d": "On a printed copy left at the desk", "correct": "B", "topic": "Data protection"},
+    {"question": "A customer uploads an expired address proof. What should you do?", "option_a": "Approve it because the name matches", "option_b": "Request a valid document through the approved process", "option_c": "Ask a colleague to approve it", "option_d": "Close the application without notice", "correct": "B", "topic": "Identity checks", "department": ""},
+    {"question": "Which of these can be accepted as current proof of address?", "option_a": "A passport that expired last year", "option_b": "A handwritten note from a neighbour", "option_c": "A bank statement dated this quarter", "option_d": "A photo of an unsigned form", "correct": "C", "topic": "Identity checks", "department": ""},
+    {"question": "How should customer identity documents be shared with a colleague?", "option_a": "Through personal email", "option_b": "Through the approved document system", "option_c": "Through a messaging app", "option_d": "On a printed copy left at the desk", "correct": "B", "topic": "Data protection", "department": ""},
 ]
 
 
@@ -42,7 +43,7 @@ def question_samples() -> list[dict[str, str]]:
 
 def template_rows(import_type: ImportType) -> list[list[str]]:
     if import_type == ImportType.QUESTIONS:
-        return [list(qf.FIELDS)] + [[sample[f] for f in qf.FIELDS] for sample in question_samples()]
+        return [list(qf.ALL_FIELDS)] + [[sample[f] for f in qf.ALL_FIELDS] for sample in question_samples()]
     return [COMPLETION_HEADERS + COMPLETION_OPTIONAL_HEADERS, ["E001", "T003", "2026-11-03", "PRESENT", ""]]
 
 
@@ -54,13 +55,16 @@ def _header_map(rows: list[list[str]], required: list[str]) -> dict[str, int]:
     return {h: i for i, h in enumerate(headers)}
 
 
-def _question_header_map(rows: list[list[str]]) -> dict[str, int]:
-    """The seven-field MCQ format. Earlier-template and unknown columns are refused, never silently ignored."""
+def _question_header_map(rows: list[list[str]], allow_department: bool = False) -> dict[str, int]:
+    """The seven-field MCQ format, plus the optional department column where it is allowed (the Import Centre; an
+    induction paper has no departments). Earlier-template and unknown columns are refused, never silently ignored."""
     headers = [h.strip().lower().lstrip("﻿") for h in rows[0]]
-    old = [h for h in qf.OLD_COLUMNS if h in headers]
+    old = [h for h in qf.OLD_COLUMNS + ([] if allow_department else [qf.DEPARTMENT]) if h in headers]
     if old:
-        raise ApiError(400, "INVALID_HEADERS", f"This file uses an old question template (column{'s' if len(old) > 1 else ''} {', '.join(old)}). Download the new template: it has only question, option_a, option_b, option_c, option_d, correct and topic. The training and test type are chosen on the import screen; TrainCheck sets the rest.")
-    unknown = [h for h in headers if h and h not in qf.FIELDS]
+        columns = "question, option_a, option_b, option_c, option_d, correct, topic and an optional department" if allow_department else "only question, option_a, option_b, option_c, option_d, correct and topic"
+        raise ApiError(400, "INVALID_HEADERS", f"This file uses an old question template (column{'s' if len(old) > 1 else ''} {', '.join(old)}). Download the new template: it has {columns}. The training and test type are chosen on the import screen; TrainCheck sets the rest.")
+    known = qf.ALL_FIELDS if allow_department else qf.FIELDS
+    unknown = [h for h in headers if h and h not in known]
     if unknown:
         raise ApiError(400, "INVALID_HEADERS", f"Use the TrainCheck question template. Unknown columns: {', '.join(unknown)}.")
     repeated = sorted({h for h in headers if h and headers.count(h) > 1})
@@ -207,10 +211,26 @@ def _validate_question(v: dict[str, str], seen: set[str], db: Session, context: 
         if problem:
             errors.append(_error("correct", problem))
 
+    # The department (Import Centre only; an induction paper passes no resolver). Never created, never guessed.
+    department = None
+    resolver: qf.DepartmentResolver | None = context.get("departments")
+    if resolver is not None:
+        raw = v.get(qf.DEPARTMENT, "")
+        if raw.strip():
+            department, problem = resolver.resolve(raw)
+            if problem:
+                errors.append(_error(qf.DEPARTMENT, problem))
+        elif getattr(selected, "department_wise_questions", False):
+            errors.append(_error(qf.DEPARTMENT, f"Required: {selected.title} uses department-wise questions, so every question must name its department (code or name)."))
+
     if errors:
         return errors, "INVALID", None
     return [], "VALID", {
         "format": qf.PAYLOAD_FORMAT,
+        # None: a legacy question without a department, used only while the training is not department-wise.
+        "department_id": str(department.id) if department else None,
+        "department_name": department.name if department else None,
+        "department_code": department.code if department else None,
         "training_id": str(selected.id),
         "test_type": context["test_type"],
         "topic": v["topic"],
@@ -249,7 +269,7 @@ def _classify_questions(rows: list[_Row], pool: qf.Pool, test_type: str) -> None
         if found:
             row.status, row.errors, row.payload = found[0], [_error("question", found[1])], None
             continue
-        groups.setdefault(qf.content_key(row.payload["question_text"]), []).append(row)
+        groups.setdefault(qf.payload_key(row.payload), []).append(row)
     for members in groups.values():
         if len(members) == 1:
             continue
@@ -262,9 +282,10 @@ def _classify_questions(rows: list[_Row], pool: qf.Pool, test_type: str) -> None
             continue
         numbers = ", ".join(str(m.number) for m in members)
         changed = ", ".join(dict.fromkeys(d for sig in signatures[1:] for d in qf.differences(signatures[0], sig)))
+        same = f" for {first.payload['department_name']}" if first.payload.get("department_id") else ""
         for row in members:
             row.status, row.payload = "CONFLICT", None
-            row.errors = [_error("question", f"Rows {numbers} have the same question text but different {changed}. None of them is imported, because the right version cannot be chosen automatically. Correct the file and validate it again. {qf.GENERIC_STEM_HINT}")]
+            row.errors = [_error("question", f"Rows {numbers} have the same question text{same} but different {changed}. None of them is imported, because the right version cannot be chosen automatically. Correct the file and validate it again. {qf.GENERIC_STEM_HINT}")]
     for row in rows:
         if row.status == "VALID":
             note = pool.other_test_note(row.payload, label, other)
@@ -340,9 +361,11 @@ def _validate_completion(v: dict[str, str], seen: set[str], db: Session, context
     notes = []
     if creates_assignment:
         notes.append(_error("assignment", "No assignment exists yet. One will be created, because the employee is active and in this training's audience."))
-    if training.id not in context["readiness"]:
-        context["readiness"][training.id] = training_service.assessment_readiness(db, training)
-    readiness = context["readiness"][training.id]
+    # A department-wise training is ready or not per department: the note is about this employee's own pool.
+    readiness_key = (training.id, employee.department_id) if training.department_wise_questions else training.id
+    if readiness_key not in context["readiness"]:
+        context["readiness"][readiness_key] = training_service.employee_readiness(db, training, employee)
+    readiness = context["readiness"][readiness_key]
     if not readiness.ready:
         notes.append(_error("assessment", f"Completion will be recorded, but the assessment will not be scheduled. {readiness.message} {readiness.action}"))
     return notes, "VALID", {"employee_id": str(employee.id), "training_id": str(training.id), "completion_date": completed.isoformat(), "source_event_id": event, "attendance": attendance}
@@ -384,7 +407,7 @@ def replace_job(db: Session, job: ImportJob, file_name: str, rows: list[list[str
 def _row_rules(import_type: ImportType, rows: list[list[str]], training: Training | None, test_type: str | None):
     check_selections(import_type, training, test_type)
     if import_type == ImportType.QUESTIONS:
-        return _validate_question, "question", _question_header_map(rows)
+        return _validate_question, "question", _question_header_map(rows, allow_department=True)
     return _validate_completion, "employee", _header_map(rows, COMPLETION_HEADERS)
 
 
@@ -393,6 +416,8 @@ def _validate_rows(db: Session, job: ImportJob, rows: list[list[str]], training:
     seen: set[str] = set()
     all_cells = [_cells(row, headers) for row in rows[1:]]
     context: dict = {"events": set(), "readiness": {}, "training": training, "test_type": test_type, "lookups": Lookups(db, import_type, all_cells)}
+    if import_type == ImportType.QUESTIONS:
+        context["departments"] = qf.DepartmentResolver(db.scalars(select(Department)).all())  # A small table, read once.
     results: list[_Row] = []
     # Spreadsheets number data rows from 2 (row 1 is the header); PDFs number question blocks from 1.
     for number, cells in enumerate(all_cells, start=getattr(rows, "first_data_row", 2)):
@@ -422,7 +447,7 @@ def _commit_question(db: Session, payload: dict, user_id: uuid.UUID, training: T
     """Creates one confirmed question and returns its generated ID.
 
     Backend-managed fields: a new unique question ID; Single choice; 1 mark and Easy difficulty; no competency,
-    explanation, department or function; Active status, because L&D Admin has reviewed the preview and confirmed it
+    explanation or function; the department resolved from the file (none for a legacy row); Active status, because L&D Admin has reviewed the preview and confirmed it
     (the question can be drawn by the selected test straight away and can be deactivated in the Question Bank); the
     internal English language default; L2 is implicit. The text is stored as supplied.
     """
@@ -431,7 +456,7 @@ def _commit_question(db: Session, payload: dict, user_id: uuid.UUID, training: T
             question_code=qf.new_code(db, taken),
             topic=payload["topic"],
             competency_id=None,
-            department_id=None,
+            department_id=uuid.UUID(payload["department_id"]) if payload.get("department_id") else None,
             function_id=None,
             question_type=payload["question_type"],
             question_text=payload["question_text"],
@@ -493,6 +518,18 @@ def _check_row_selection(job: ImportJob, payload: dict) -> None:
         raise ApiError(422, "SELECTION_MISMATCH", "This row was validated for a different training or test type. Validate the file again.")
 
 
+def _check_row_department(db: Session, job: ImportJob, payload: dict) -> None:
+    """Rechecked when confirming: the training may have become department-wise, or the department may have been
+    deleted or deactivated, since the preview."""
+    if not payload.get("department_id"):
+        if job.training.department_wise_questions:
+            raise ApiError(422, "DEPARTMENT_REQUIRED", f"{job.training.title} now uses department-wise questions, and this row names no department. Add the department to the file and validate it again.")
+        return
+    department = db.get(Department, uuid.UUID(payload["department_id"]))
+    if department is None or not department.is_active:
+        raise ApiError(422, "DEPARTMENT_UNAVAILABLE", f"The department {payload.get('department_name') or ''} no longer exists or is inactive. Nothing was imported for this row; validate the file again.".replace("  ", " "))
+
+
 def check_commit_selection(job: ImportJob, training_id: str | None, test_type: str | None) -> None:
     """When the page says which training and test type it is confirming, they must be the ones validated.
 
@@ -541,27 +578,55 @@ def difficulty_notice(db: Session, job: ImportJob) -> str | None:
     config = active_config(db, job.training_id, job.test_type)
     if config is None or not config.difficulty_mix:
         return None
-    report = pool_report(db, job.training_id, config.question_count, config.difficulty_mix, assessment_type=job.test_type)
-    available = dict(report["eligible_by_difficulty"])
-    if job.status == ImportStatus.READY:
-        available[qf.DEFAULT_DIFFICULTY] += sum(1 for r in job.rows if r.row_status == "VALID")
-    short = [(level, config.difficulty_mix.get(level, 0), available[level]) for level in ("EASY", "MEDIUM", "HARD") if config.difficulty_mix.get(level, 0) > available[level]]
-    if not short:
-        return None
     test = TEST_TYPE_LABEL[job.test_type]
-    needs = ", ".join(f"{wanted} {level.title()}" for level, wanted, _ in short)
-    has = ", ".join(f"{have} {level.title()}" for level, _, have in short)
     after = "after this import" if job.status == ImportStatus.READY else "now"
+    pending = [r.payload for r in job.rows if r.row_status == "VALID" and r.payload] if job.status == ImportStatus.READY else []
+    # A department-wise training is checked per department named in this import, against that department's pool.
+    if job.training is not None and job.training.department_wise_questions:
+        named = [r.payload for r in job.rows if r.row_status in ("VALID", "IMPORTED") and r.payload and r.payload.get("department_id")]
+        departments = {p["department_id"]: p.get("department_name") for p in named}
+        scopes = [(DepartmentScope(uuid.UUID(i), n), sum(1 for p in pending if p.get("department_id") == i)) for i, n in sorted(departments.items(), key=lambda item: item[1] or "")]
+    else:
+        scopes = [(None, len(pending))]
+    notes = []
+    for scope, added in scopes:
+        report = pool_report(db, job.training_id, config.question_count, config.difficulty_mix, assessment_type=job.test_type, scope=scope)
+        available = dict(report["eligible_by_difficulty"])
+        available[qf.DEFAULT_DIFFICULTY] += added
+        short = [(level, config.difficulty_mix.get(level, 0), available[level]) for level in ("EASY", "MEDIUM", "HARD") if config.difficulty_mix.get(level, 0) > available[level]]
+        if not short:
+            continue
+        needs = ", ".join(f"{wanted} {level.title()}" for level, wanted, _ in short)
+        has = ", ".join(f"{have} {level.title()}" for level, _, have in short)
+        whose = f"{scope.name}: " if scope is not None else ""
+        notes.append(f"{whose}This training's {test} configuration requires {needs} questions; available {after}: {has}.")
+    if not notes:
+        return None
     return (
-        f"This training's {test} configuration requires {needs} questions; available {after}: {has}. "
-        "Imported questions are Easy, so they do not count toward Medium or Hard. The assessment stays not ready until you change "
+        " ".join(notes) + " Imported questions are Easy, so they do not count toward Medium or Hard. The assessment stays not ready"
+        f"{' for those departments' if scopes and scopes[0][0] is not None else ''} until you change "
         "question difficulties in the Question Bank or adjust the difficulty mix in Assessment Configuration."
     )
 
 
+def recheck_scheduling(db: Session, job: ImportJob, user_id: uuid.UUID) -> dict | None:
+    """After post-test questions are imported into a department-wise training, employees whose department pool has
+    just become ready get the post-test they were waiting for (training.service.recheck_after_import)."""
+    if job.import_type != ImportType.QUESTIONS or job.training is None or job.test_type != AssessmentType.POST_TEST or job.accepted_rows == 0:
+        return None
+    return training_service.recheck_after_import(db, job.training, user_id)
+
+
 def outdated_question_preview(job: ImportJob) -> bool:
-    """A question preview validated with the old template (its rows carry a file-supplied ID, type and status)."""
-    return job.import_type == ImportType.QUESTIONS and any(r.row_status == "VALID" and (not r.payload or r.payload.get("format") != qf.PAYLOAD_FORMAT) for r in job.rows)
+    """A question preview that must be validated again before it is confirmed: one validated with an old template
+    (its rows carry a file-supplied ID, type and status), or one validated before departments were read (format 3)
+    for a training that is now department-wise. A format-3 preview for any other training is confirmed as legacy
+    questions without a department, as it was validated."""
+    if job.import_type != ImportType.QUESTIONS:
+        return False
+    department_wise = job.training is not None and job.training.department_wise_questions
+    accepted = (qf.PAYLOAD_FORMAT,) if department_wise else (qf.PAYLOAD_FORMAT, qf.LEGACY_PAYLOAD_FORMAT)
+    return any(r.row_status == "VALID" and (not r.payload or r.payload.get("format") not in accepted) for r in job.rows)
 
 
 def commit_job(db: Session, job: ImportJob, user_id: uuid.UUID) -> ImportJob:
@@ -582,6 +647,8 @@ def commit_job(db: Session, job: ImportJob, user_id: uuid.UUID) -> ImportJob:
         if problem:
             raise ApiError(409, problem.code, f"{problem.message} Cancel this preview and validate the file again.")
         if outdated_question_preview(job):
+            if job.training.department_wise_questions:
+                raise conflict("IMPORT_NEEDS_REVALIDATION", f"{job.training.title} uses department-wise questions, and this preview was validated before departments were read. Edit the import and validate a file with the department column before importing.")
             raise conflict("IMPORT_NEEDS_REVALIDATION", "This preview was validated with an old question template. Edit the import and validate a file made from the new template before importing.")
         # Duplicates and conflicts are checked again, under the lock, against the pool as it is now.
         lock_training_imports(db, job.training.id)
@@ -597,6 +664,7 @@ def commit_job(db: Session, job: ImportJob, user_id: uuid.UUID) -> ImportJob:
             notes: list[dict[str, str]] = []
             if job.import_type == ImportType.QUESTIONS:
                 _check_row_selection(job, row.payload)
+                _check_row_department(db, job, row.payload)
                 found = pool.match(row.payload, test_label)
                 if found:
                     raise ApiError(409, "DUPLICATE" if found[0] == "DUPLICATE" else "QUESTION_CONFLICT", f"Rechecked when importing: {found[1]}")

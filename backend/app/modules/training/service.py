@@ -35,7 +35,7 @@ from app.core.responses import iso
 from app.models import AssessmentAttempt, AssessmentConfig, AssessmentObligation, Employee, Enrolment, Training, TrainingBatch, TrainingCompletion
 from app.modules.assessment.gate import obligation_startable
 from app.modules.assessment.scheduling import CalendarView, calculate_due_at, load_calendar, schedule_snapshot
-from app.modules.assessment.service import active_config, counted_attempts, finalise_attempt, pool_message, pool_report
+from app.modules.assessment.service import active_config, counted_attempts, employee_scope, finalise_attempt, pool_message, pool_problem, pool_report, training_pool_report
 from app.modules.behaviour.service import create_cycles
 from app.modules.notifications.service import notify_employee, notify_roles
 from app.modules.organisation.people import is_learner
@@ -240,9 +240,18 @@ class Readiness:
     action: str | None = None
     config: AssessmentConfig | None = None
     pool: dict | None = None
+    # Department-wise trainings: the employee this readiness was measured for (their department's pool). None for a
+    # training-wide readiness, which never decides whether one employee's assessment is scheduled.
+    for_employee: uuid.UUID | None = None
 
     def view(self) -> dict:
-        return {"ready": self.ready, "reason": self.reason, "message": self.message, "action": self.action}
+        data = {"ready": self.ready, "reason": self.reason, "message": self.message, "action": self.action}
+        if self.pool and self.pool.get("departments") is not None:
+            data["departments"] = [
+                {"department_id": d["department_id"], "department_name": d["department_name"], "ready": d["ready"], "eligible": d["eligible"], "required": d["required"]}
+                for d in self.pool["departments"]
+            ]
+        return data
 
 
 SCHEDULE_ACTION = "then open the training in Training Management and select Schedule pending assessments."
@@ -254,15 +263,48 @@ def readiness_from(training: Training, config: AssessmentConfig | None, report: 
         return Readiness(False, "NOT_CONFIGURED", f"{training.title} has no active assessment configuration.", f"Save the assessment rules in Assessment Configuration, {SCHEDULE_ACTION}")
     if report is None or not report.get("ready"):
         message = pool_message(report, training.title) if report else "The question pool could not be checked."
+        if report and "NO_DEPARTMENT" in report.get("reasons", []):
+            return Readiness(False, "NO_DEPARTMENT", message, f"Record the employee's department, {SCHEDULE_ACTION}", config, report)
+        if report and report.get("department_wise"):
+            action = f"Import or add questions for the departments named, or reduce questions per attempt in Assessment Configuration, {SCHEDULE_ACTION}"
+            return Readiness(False, "DEPARTMENT_POOL_INSUFFICIENT", message, action, config, report)
         return Readiness(False, "QUESTION_POOL_INSUFFICIENT", message, f"Add or import questions, or reduce questions per attempt in Assessment Configuration, {SCHEDULE_ACTION}", config, report)
+    if report.get("departments") is not None:
+        names = ", ".join(d["department_name"] for d in report["departments"]) or "no department yet"
+        return Readiness(True, None, f"{training.title} is ready for every department checked ({names}): {config.question_count} questions per attempt from each employee's own department.", None, config, report)
+    if report.get("department_wise"):
+        return Readiness(True, None, f"{training.title} is ready for {report['department_name']}: {report['eligible']} eligible questions for {config.question_count} per attempt.", None, config, report)
     return Readiness(True, None, f"{training.title} is ready: {report['eligible']} eligible questions for {config.question_count} per attempt.", None, config, report)
 
 
 def assessment_readiness(db: Session, training: Training) -> Readiness:
-    """Whether a post-test can be scheduled now: an active configuration whose pool can run."""
+    """Whether a post-test can be scheduled now: an active configuration whose pool can run. For a department-wise
+    training this is the summary over every relevant department, for L&D pages; scheduling one employee always uses
+    employee_readiness, so a short department never holds up a ready one."""
     config = active_config(db, training.id, AssessmentType.POST_TEST)
-    report = pool_report(db, training.id, config.question_count, config.difficulty_mix, assessment_type=AssessmentType.POST_TEST) if config else None
+    report = training_pool_report(db, training, config.question_count, config.difficulty_mix, assessment_type=AssessmentType.POST_TEST) if config else None
     return readiness_from(training, config, report)
+
+
+def employee_readiness(db: Session, training: Training, employee: Employee) -> Readiness:
+    """Whether this employee's post-test can be scheduled now. Department-wise trainings measure the employee's own
+    department pool (their department as it is now); other trainings the training's whole pool, as before."""
+    scope = employee_scope(training, employee)
+    if scope is None:
+        return assessment_readiness(db, training)
+    config = active_config(db, training.id, AssessmentType.POST_TEST)
+    report = pool_report(db, training.id, config.question_count, config.difficulty_mix, assessment_type=AssessmentType.POST_TEST, scope=scope) if config else None
+    readiness = readiness_from(training, config, report)
+    readiness.for_employee = employee.id
+    return readiness
+
+
+def readiness_for(db: Session, training: Training, employee: Employee, readiness: Readiness | None) -> Readiness:
+    """The readiness that decides one employee's scheduling: the one given, unless it was measured for the training
+    as a whole (or another employee) in a department-wise training."""
+    if readiness is not None and (not training.department_wise_questions or readiness.for_employee == employee.id):
+        return readiness
+    return employee_readiness(db, training, employee)
 
 
 def lock_enrolment(db: Session, enrolment_id: uuid.UUID) -> None:
@@ -312,6 +354,13 @@ def assessment_counts(enrolments: list[Enrolment]) -> dict[str, int]:
     return {"submitted": sum(1 for r in results if r is not None), "failed": sum(1 for r in results if r == ResultStatus.NOT_PASSED)}
 
 
+def _pool_key(readiness: Readiness) -> str:
+    pool = readiness.pool or {}
+    if not pool.get("department_wise") or pool.get("departments") is not None:
+        return ""  # The legacy key: one alert per training per day.
+    return f"{pool.get('department_id') or 'NONE'}:"
+
+
 def alert_not_scheduled(db: Session, training: Training, readiness: Readiness, now: datetime) -> None:
     """One in-app alert per training per day to L&D, however many completions were affected."""
     notify_roles(
@@ -321,7 +370,8 @@ def alert_not_scheduled(db: Session, training: Training, readiness: Readiness, n
         f"Assessments not scheduled: {training.title}",
         f"Training completion was recorded, but the mandatory assessment could not be scheduled. {readiness.message} {readiness.action}",
         "/lnd/completion",
-        f"not-scheduled:{training.id}:{load_calendar(db).local_date(now).isoformat()}",
+        # A department-wise training alerts once per department pool per day, so each short department is named.
+        f"not-scheduled:{training.id}:{_pool_key(readiness)}{load_calendar(db).local_date(now).isoformat()}",
         now,
     )
 
@@ -342,7 +392,7 @@ def schedule_post_test(db: Session, enrolment: Enrolment, completed_at: datetime
     existing = latest_post_obligation(db, enrolment.id, training_cycle)
     if existing is not None:
         return {"status": "ALREADY_SCHEDULED", "reason": None, "message": f"An assessment already exists for {label}.", "action": None, "due_at": iso(existing.due_at), "obligation": existing}
-    readiness = readiness or assessment_readiness(db, training)
+    readiness = readiness_for(db, training, employee, readiness)
     if not readiness.ready:
         record_audit(db, actor_id, "ASSESSMENT_NOT_SCHEDULED", "enrolment", enrolment.id, reason=readiness.reason, after={"employee": employee.employee_code, "training": training.training_code, "message": readiness.message})
         alert_not_scheduled(db, training, readiness, now)
@@ -441,11 +491,9 @@ def apply_schedule(db: Session, training: Training, config: AssessmentConfig, ac
     calendar = load_calendar(db)
     scheduled: list[dict] = []
     readiness = assessment_readiness(db, training)
-    if readiness.ready and readiness.config is not None and readiness.config.id == config.id:
-        for enrolment in unscheduled_completions(db, training.id):
-            outcome = schedule_post_test(db, enrolment, enrolment.completion.completed_at, actor_id, now, readiness)
-            if outcome["status"] == "SCHEDULED":
-                scheduled.append({"employee_code": enrolment.employee.employee_code, "employee_name": enrolment.employee.full_name, "due_at": outcome["due_at"]})
+    # A department-wise training schedules every employee whose own department pool is ready, whatever the others'.
+    if readiness.config is not None and readiness.config.id == config.id and (readiness.ready or training.department_wise_questions):
+        scheduled, _ = schedule_waiting_completions(db, training, readiness, actor_id, now)
     rescheduled: list[dict] = []
     for candidate in not_started_post_tests(db, training.id):
         obligation = lock_if_not_started(db, candidate.id)
@@ -476,6 +524,42 @@ def apply_schedule(db: Session, training: Training, config: AssessmentConfig, ac
     if scheduled or rescheduled:
         record_audit(db, actor_id, "ASSESSMENT_SCHEDULE_APPLIED", "training", training.id, after={"config_version": config.version, "scheduled": len(scheduled), "rescheduled": len(rescheduled)})
     return {"scheduled": scheduled, "rescheduled": rescheduled}
+
+
+def schedule_waiting_completions(db: Session, training: Training, readiness: Readiness, actor_id: uuid.UUID | None, now: datetime) -> tuple[list[dict], list[dict]]:
+    """Schedules the post-test of every recorded completion still waiting for one. Returns (scheduled, still waiting).
+
+    In a department-wise training each employee is checked against their own department pool first: a ready
+    department is scheduled now, and an employee whose department is short (or who has no department) keeps waiting,
+    named with the reason, without a new alert or audit entry for each repeat check."""
+    scheduled: list[dict] = []
+    waiting: list[dict] = []
+    for enrolment in unscheduled_completions(db, training.id):
+        employee = enrolment.employee
+        own = readiness_for(db, training, employee, readiness)
+        if training.department_wise_questions and not own.ready:
+            waiting.append({"employee_code": employee.employee_code, "employee_name": employee.full_name, "reason": own.message})
+            continue
+        outcome = schedule_post_test(db, enrolment, enrolment.completion.completed_at, actor_id, now, own)
+        if outcome["status"] == "SCHEDULED":
+            scheduled.append({"employee_code": employee.employee_code, "employee_name": employee.full_name, "due_at": outcome["due_at"]})
+    return scheduled, waiting
+
+
+def recheck_after_import(db: Session, training: Training, actor_id: uuid.UUID | None, now: datetime | None = None) -> dict | None:
+    """After questions are imported into a department-wise training, schedules the post-tests of employees whose
+    department pool has just become ready. Assessments already scheduled need nothing: they are checked against their
+    department pool whenever they are opened, reminded or shown. Nothing changes for other trainings."""
+    if not training.department_wise_questions:
+        return None
+    now = now or utcnow()
+    readiness = assessment_readiness(db, training)
+    if readiness.config is None:
+        return {"scheduled": [], "still_waiting": [], "readiness": readiness.view()}
+    scheduled, waiting = schedule_waiting_completions(db, training, readiness, actor_id, now)
+    if scheduled:
+        record_audit(db, actor_id, "PENDING_ASSESSMENTS_SCHEDULED", "training", training.id, reason="Questions imported for department-wise pools.", after={"scheduled": len(scheduled), "still_waiting": len(waiting)})
+    return {"scheduled": scheduled, "still_waiting": waiting, "readiness": readiness.view()}
 
 
 def scheduling_view(outcome: dict) -> dict:
@@ -611,22 +695,27 @@ def schedule_pending_assessments(db: Session, training: Training, actor_id: uuid
     """
     now = now or utcnow()
     readiness = assessment_readiness(db, training)
-    if not readiness.ready:
+    department_wise = training.department_wise_questions
+    # A department-wise training is refused only without rules to schedule with; a short department is reported per
+    # employee below and never holds up the departments that are ready.
+    if not readiness.ready and not (department_wise and readiness.config is not None):
         raise ApiError(422, readiness.reason or "NOT_READY", f"Nothing can be scheduled yet. {readiness.message} {readiness.action}", {**readiness.view(), "pool": readiness.pool})
-    scheduled = []
-    for enrolment in unscheduled_completions(db, training.id):
-        outcome = schedule_post_test(db, enrolment, enrolment.completion.completed_at, actor_id, now, readiness)
-        if outcome["status"] == "SCHEDULED":
-            scheduled.append({"employee_code": enrolment.employee.employee_code, "employee_name": enrolment.employee.full_name, "due_at": outcome["due_at"]})
+    scheduled, still_blocked = schedule_waiting_completions(db, training, readiness, actor_id, now)
 
     config = readiness.config
-    moved, still_blocked = [], []
+    moved = []
     for candidate in unavailable_for_training(db, training.id):
         # Locked and read again: another recovery may have moved it, or the employee started or finished it, meanwhile.
         obligation = db.scalar(select(AssessmentObligation).where(AssessmentObligation.id == candidate.id).with_for_update().execution_options(populate_existing=True))
         if obligation is None or obligation.status not in OPEN_OBLIGATION_STATUSES or obligation.config_id == config.id or obligation_startable(db, obligation, {}):
             continue
         employee = obligation.employee
+        if department_wise:
+            # Moving onto the current rules helps only if the employee's own department pool can run them.
+            problem = pool_problem(db, config, scope=employee_scope(training, employee))
+            if problem:
+                still_blocked.append({"employee_code": employee.employee_code, "employee_name": employee.full_name, "reason": pool_message(problem, training.title)})
+                continue
         if counted_attempts(obligation) >= config.max_attempts:
             still_blocked.append({"employee_code": employee.employee_code, "employee_name": employee.full_name, "reason": "Attempts already used reach the current maximum. Waive it or open a new cycle."})
             continue

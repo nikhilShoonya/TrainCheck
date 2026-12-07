@@ -39,6 +39,27 @@ export interface PoolReport {
   reason: string | null;
   reasons?: string[];
   ready: boolean | null;
+  /** The training draws each employee's questions only from their own department. */
+  department_wise?: boolean;
+  /** One department's pool (department-wise trainings): its department, or null for employees without one. */
+  department_id?: string | null;
+  department_name?: string | null;
+  /** A department-wise training's summary: one pool per relevant department. */
+  departments?: PoolReport[];
+  /** Active questions linked for this test with no department: never drawn while department-wise is on. */
+  without_department?: number;
+  short_departments?: string[];
+  ready_departments?: string[];
+}
+
+/** The rule shown wherever L&D switches department-wise questions on or reads its pools. */
+export const DEPARTMENT_WISE_RULE =
+  "Each employee's pre-test, post-test and retakes draw only from questions of the employee's own department that are linked to this training for that test and are Active. " +
+  "Questions of other departments, and questions without a department, are never used. If a department has too few questions, only that department's employees are held; other departments are not affected. Employees without a department cannot start.";
+
+/** Whether the report is a department-wise training's summary with one pool per department. */
+export function isDepartmentWise(report: PoolReport): boolean {
+  return Array.isArray(report.departments);
 }
 
 export const SUGGESTED_MAX_QUESTIONS = 10;
@@ -60,6 +81,13 @@ export interface PlanCheck {
 
 /** Compares a planned configuration with the backend's counts. Difficulty is checked only when a mix is set. */
 export function checkPlan(report: PoolReport, count: number | null, mix: Record<Difficulty, number> | null): PlanCheck {
+  if (isDepartmentWise(report)) {
+    // Each department is checked on its own (departmentChecks). A short department never blocks saving: it holds only
+    // that department's employees. Only a mix that does not add up blocks the form.
+    const mixTotal = mix ? DIFFICULTIES.reduce((sum, d) => sum + (mix[d] || 0), 0) : null;
+    const mixMismatch = mix !== null && count !== null && mixTotal !== count;
+    return { shortfall: 0, mixTotal, mixMismatch, gaps: [], ready: Boolean(count) && !mixMismatch };
+  }
   const shortfall = count ? Math.max(0, count - report.eligible) : 0;
   const mixTotal = mix ? DIFFICULTIES.reduce((sum, d) => sum + (mix[d] || 0), 0) : null;
   const gaps = mix
@@ -67,6 +95,36 @@ export function checkPlan(report: PoolReport, count: number | null, mix: Record<
     : [];
   const mixMismatch = mix !== null && count !== null && mixTotal !== count;
   return { shortfall, mixTotal, mixMismatch, gaps, ready: Boolean(count) && shortfall === 0 && !mixMismatch && gaps.length === 0 };
+}
+
+export interface DepartmentCheck {
+  name: string;
+  eligible: number;
+  byDifficulty: Record<Difficulty, number>;
+  shortfall: number;
+  gaps: DifficultyGap[];
+  noDepartment: boolean;
+  ready: boolean;
+}
+
+/** Each department's pool compared with the planned count and mix, in the backend's order. */
+export function departmentChecks(report: PoolReport, count: number | null, mix: Record<Difficulty, number> | null): DepartmentCheck[] {
+  return (report.departments ?? []).map((d) => {
+    const noDepartment = !d.department_id;
+    const plan = checkPlan({ ...d, departments: undefined }, count, mix);
+    const name = d.department_name ?? "Employees without a department";
+    return { name, eligible: d.eligible, byDifficulty: d.eligible_by_difficulty, shortfall: plan.shortfall, gaps: plan.gaps, noDepartment, ready: !noDepartment && Boolean(count) && plan.shortfall === 0 && plan.gaps.length === 0 };
+  });
+}
+
+/** One department's status in words. */
+export function departmentStatus(check: DepartmentCheck): string {
+  if (check.noDepartment) return "No department recorded: these employees cannot start until one is set";
+  if (check.ready) return "Ready";
+  const parts: string[] = [];
+  if (check.shortfall) parts.push(`${check.shortfall} more question${check.shortfall === 1 ? "" : "s"} needed`);
+  for (const gap of check.gaps) parts.push(`${DIFFICULTY_LABEL[gap.difficulty]} short by ${gap.shortfall}`);
+  return parts.join("; ") || "Not ready";
 }
 
 const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
@@ -92,6 +150,12 @@ export function exclusionNotes(report: PoolReport): string[] {
 /** A summary of a saved configuration's problem, for places other than the settings form. */
 export function describePool(report: PoolReport, title: string): string {
   if (report.reason === "NOT_CONFIGURED") return `No assessment is configured yet. ${title} has ${plural(report.eligible, "eligible active question")}.`;
+  if (isDepartmentWise(report)) {
+    const short = departmentChecks(report, report.required, report.difficulty_mix).filter((d) => !d.ready);
+    const parts = short.map((d) => (d.noDepartment ? "Some assigned employees have no department and cannot start." : `${d.name}: ${d.eligible} of ${report.required} questions${d.gaps.length ? `, ${departmentStatus(d)}` : ""}. Only ${d.name} employees are held.`));
+    if (report.mix_total !== null && report.required !== null && report.mix_total !== report.required) parts.unshift(`The difficulty counts total ${report.mix_total}, but questions per attempt is ${report.required}.`);
+    return parts.join(" ") || "Every department's question pool satisfies this assessment.";
+  }
   const parts: string[] = [];
   if (report.required !== null && report.shortfall) parts.push(shortfallSentence(title, report.eligible, report.required));
   if (report.mix_total !== null && report.required !== null && report.mix_total !== report.required) parts.push(`The difficulty counts total ${report.mix_total}, but questions per attempt is ${report.required}.`);

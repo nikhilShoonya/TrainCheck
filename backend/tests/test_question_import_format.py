@@ -170,7 +170,7 @@ PREVIOUS_TEMPLATE = ["training", "department", "topic", "competency", "question"
         ([*FIELDS, "difficulty", "marks"], "old question template (columns difficulty, marks)"),
         ([*FIELDS, "competency"], "old question template (column competency)"),
         (["id", *FIELDS], "old question template (column id)"),
-        (PREVIOUS_TEMPLATE, "old question template (columns training, department, competency, options_extra, explanation, difficulty, marks)"),
+        (PREVIOUS_TEMPLATE, "old question template (columns training, competency, options_extra, explanation, difficulty, marks)"),  # department is now an optional column
         ([*FIELDS, "notes"], "Unknown columns: notes"),
         ([f for f in FIELDS if f != "topic"], "Missing columns: topic"),
         ([*FIELDS, "question"], "more than once: question"),

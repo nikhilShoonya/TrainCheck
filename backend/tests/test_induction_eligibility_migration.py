@@ -36,6 +36,14 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 BEFORE = "b7e3d1a9c5f2"
 
 
+def _head() -> str:
+    """The newest migration. Later migrations follow d3f7a1c9e5b2, so the refused downgrade is compared with the head."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    return ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini"))).get_current_head()
+
+
 def _alembic(url: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-m", "alembic", *args], cwd=BACKEND_DIR, env={**os.environ, "DATABASE_URL": url}, capture_output=True, text=True)
 
@@ -141,7 +149,7 @@ def test_upgrade_keeps_existing_records_and_downgrade_refuses_once_the_new_rules
     assert refused.returncode != 0 and "cannot be reversed" in refused.stderr
     engine, db = _session(scratch_url)
     try:
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "d3f7a1c9e5b2"
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == _head()  # Unchanged: still the head.
         assert db.scalar(select(func.count()).select_from(InductionAssignment)) == 2
         # Once those rows are gone the downgrade works, and upgrading again restores the new rules.
         db.execute(text("DELETE FROM induction_assignments WHERE induction_id = :it"), {"it": ids["it"]})

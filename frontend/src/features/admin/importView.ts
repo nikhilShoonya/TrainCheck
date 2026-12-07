@@ -124,3 +124,31 @@ export function importSummary(job: SummaryJob): string {
   if (job.status === "READY") return `${job.file_name} validated. ${count(job.counts.VALID ?? 0, "row")} will be imported; ${skipped}. Nothing has been imported yet.`;
   return `Import finished. ${count(job.counts.IMPORTED ?? 0, "row")} imported; ${skipped}.`;
 }
+
+/** The department column of a question preview row. A row without a department is a legacy question: it is used only
+ *  by trainings that are not department-wise. Rows that will not be imported show a dash. */
+export function rowDepartment(row: { status: string; department?: string | null; legacy?: boolean }): string {
+  if (row.status !== "VALID" && row.status !== "IMPORTED") return "—";
+  if (row.department) return row.department;
+  return row.legacy ? "No department (legacy)" : "—";
+}
+
+/** Shown above a question preview for a department-wise training. */
+export const DEPARTMENT_IMPORT_HELP =
+  "This training uses department-wise questions: every row must name an existing department (its code or name) in the department column. Rows without one are rejected, and no department is ever created. The same question text may be imported once for each department.";
+
+export interface SchedulingRecheck {
+  scheduled: { employee_code: string; employee_name: string }[];
+  still_waiting: { employee_code: string; employee_name: string; reason: string }[];
+}
+
+/** What the readiness recheck after a department-wise post-test import did, or "" when it had nothing to do. */
+export function recheckSummary(recheck: SchedulingRecheck | null | undefined): string {
+  if (!recheck) return "";
+  const parts: string[] = [];
+  const n = recheck.scheduled.length;
+  if (n) parts.push(`${count(n, "waiting employee")} now ${n === 1 ? "has" : "have"} a scheduled assessment.`);
+  const w = recheck.still_waiting.length;
+  if (w) parts.push(`${count(w, "employee")} still ${w === 1 ? "waits" : "wait"} for questions in their department.`);
+  return parts.join(" ");
+}
